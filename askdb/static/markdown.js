@@ -919,11 +919,12 @@ function listNode(block, ctx, zone) {
 }
 
 function blockNodes(blocks, ctx, seen, top, zone = "prose") {
-  return blocks.map((block) => {
+  const nodes = blocks.map((block) => {
     const node = drawBlock(block, ctx, seen, top, zone);
     ctx.block?.(block, node);
     return node;
   });
+  return top && ctx.layoutFigures ? ctx.layoutFigures(nodes) : nodes;
 }
 
 function drawBlock(block, ctx, seen, top, zone) {
@@ -952,6 +953,10 @@ function drawBlock(block, ctx, seen, top, zone) {
         const drawn = ctx.svgPreview(block.text, block.index);
         if (drawn) return drawn;
         return ctx.codeBlock(block.text, { lang: block.lang || sniff(block.text) });
+      }
+      if (top && (block.lang === "chart" || block.lang === "kpi") && ctx.dataFigure) {
+        const figure = ctx.dataFigure(block.lang, block.text);
+        if (figure) return figure;
       }
       if (top && block.lang === "mindmap" && ctx.mindmap) return ctx.mindmap(block.text);
       if (top && (block.lang === "mermaid" || block.lang === "diagram" || block.lang === "wave") && ctx.diagram) return ctx.diagram(block.text, block.lang);

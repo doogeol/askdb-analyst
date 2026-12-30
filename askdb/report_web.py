@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import datetime as dt
 import html
-import json
 
-from . import diagram_svg, faithful, keywords, md, schedule_svg
+from . import diagram_svg, faithful, keywords, md, report_visuals, schedule_svg
 
 CSS = """
 *{box-sizing:border-box}
@@ -44,6 +43,9 @@ tr{break-inside:avoid}tbody tr:nth-child(even){background:#f5f8fa}
 .n{text-align:right}.c{text-align:center}
 .caption{display:block;font-size:.88rem;margin:.85rem 0 .3rem;color:var(--accent);break-after:avoid}
 figure,svg,img{max-width:100%;height:auto}
+p:has(>strong:only-child):has(+.caption,+figure,+.fx-kpi){break-after:avoid}
+.fx-kpi{margin-inline-end:.6rem;max-width:100%;vertical-align:top}
+.fx-kpi strong{color:var(--accent)}
 [data-part=lead]>h2+p,[data-part=question]>h2+p{font-size:1.16rem;line-height:1.6;font-weight:600}
 [data-part=risk]{border-left:3px solid #ae6617;padding:.1rem 1.1rem}
 [data-part=risk]>h2{color:#884807;margin-top:.35rem}
@@ -191,11 +193,18 @@ def figure(block, number):
         return diagram_svg.figure_html(lang, source, number, download=False)[0]
     if lang in ("timeline", "kanban"):
         return schedule_svg.figure_html(lang, source, dt.date.today())[0]
-    if lang == "chart":
+    data = report_visuals.read(block)
+    if data and lang == "kpi":
+        return faithful.View(apps=False).kpi(data["label"], report_visuals.metric_text(data["value"]))
+    if data and lang == "chart":
         try:
-            return faithful.chart(json.loads(source))
-        except (ValueError, TypeError, RecursionError):
-            pass
+            figure_html = faithful.chart(data)
+        except (ValueError, ArithmeticError, StopIteration):
+            figure_html = ""
+        if figure_html:
+            return figure_html
+        table = report_visuals.chart_table(data)
+        return faithful.View(apps=False).table(table["head"], table["rows"])
     return ""
 
 

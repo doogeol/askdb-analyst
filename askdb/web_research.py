@@ -17,7 +17,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from . import agent, apps, autopilot, chats, research, runq, web_connections, web_wiki_chat, wiki, wiki_send
-from . import read_snapshot, report_layout, research_plan as rp, writing_styles
+from . import read_snapshot, report_layout, research_plan as rp, visuals, writing_styles
 from .research import ResearchError
 
 _SEEN: dict = {}  # state.json path -> (mtime_ns, the few fields the side tree needs): a file is read again only when it changed
@@ -57,6 +57,13 @@ def routes(ctx) -> list:
         try:
             active = running(hub, rid)
             shown = research.view(project, rid, active)
+            # The engine writes waiting_plan / done before releasing its read snapshot.
+            # Keep polling until idle() can accept the very next click.
+            if active and shown["status"] not in ("planning", "running"):
+                planning = shown["status"] in ("clarifying", "waiting_plan")
+                pending = "planning" if planning else "running"
+                shown.update(status=pending, status_label=research.STATUS_WORDS[pending],
+                             phase_label="조사 자료 정리 중", last_activity="조사 자료 정리 중")
             engine = state_of(hub)["engines"].get(rid)
             if active and engine is None and hub.sync.get("running") and not project.warehouse.is_file():
                 shown.update(waiting_for_sync=True, phase_label="첫 동기화 대기 중")
@@ -143,6 +150,11 @@ def routes(ctx) -> list:
             from .web import MAX_ROWS
 
             shown = research.first_chart(project, store.id)
+            if state.get("embedded_visuals"):
+                shown.pop("chart", None)
+                from . import visual_plan
+                if visual_plan.result_is_secret(shown):
+                    shown = {}
             if shown.get("result") and len(shown["result"]["rows"]) > MAX_ROWS:
                 shown["result"] = {**shown["result"], "rows": shown["result"]["rows"][:MAX_ROWS], "truncated": True}
             tokens = state.get("tokens") or [0, 0]
@@ -323,8 +335,13 @@ def routes(ctx) -> list:
             model = writing_styles.resolve(project, node["id"], choice=data.get("writing_style"))
             made = research.new_store(project, node["id"], question, scope=node.get("scope"), autopilot=auto)
             research.save_choice(made, choice)
+            updates = {}
             if writing_styles.instruction(model):
-                made.save_state({**made.state(), "writing_style": model})
+                updates["writing_style"] = model
+            if chosen := visuals.required_of(node):
+                updates["visual_required"] = chosen
+            if updates:
+                made.save_state({**made.state(), **updates})
         except ValueError as exc:
             raise ctx.ApiError(400, str(exc)) from None
         except ResearchError as exc:

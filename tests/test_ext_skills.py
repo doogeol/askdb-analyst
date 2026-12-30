@@ -3,6 +3,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -48,6 +49,24 @@ def test_parse_name_description_body(tmp_path):
     assert {f["path"]: f["kind"] for f in skill["files"]} == {"SKILL.md": "skill", "notes": "reference"}
     assert skill["size"] == sum(f["size"] for f in skill["files"])
     assert skill["license"] is None
+
+
+def test_optional_askdb_visuals_skill_covers_every_requested_view(no_subprocess):
+    from askdb import md, visuals
+
+    folder = Path(__file__).resolve().parents[1] / "skills" / "askdb-visuals"
+    skill = read_skill(folder)
+    assert skill["name"] == folder.name and skill["description"]
+    assert not skill["scripts"] and not skill["warnings"]
+    notes, applied = plan_notes("@askdb-visuals 원표를 시각화해 줘", [{**skill, "id": "v"}], [],
+                                lambda item: item["body"])
+    assert [(a["how"], a["mode"]) for a in applied] == [("mentioned", "full")]
+    rows = [row for block in md.blocks(notes[0]) if block["type"] == "table" for row in block["rows"]]
+    assert len(rows) == 18
+    guidance = {md.plain(key): meaning for key, label, meaning in rows if label.strip() and meaning.strip()}
+    assert set(guidance) == set(visuals.REQUIRED_TYPES)
+    assert "단위" in guidance["stacked"] and "관계" in guidance["er"] and "시간" in guidance["wave"]
+    assert "원표" in notes[0] and "요약" in notes[0] and "출처" in notes[0]
 
 
 def test_missing_front_matter_uses_folder_name(tmp_path):

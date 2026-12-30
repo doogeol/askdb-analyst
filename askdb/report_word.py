@@ -7,7 +7,7 @@ import re
 import unicodedata
 import zipfile
 
-from . import md
+from . import diagram_svg, faithful, md, report_layout, report_visuals
 
 NS = "http://schemas.openxmlformats.org/"
 W = NS + "wordprocessingml/2006/main"
@@ -91,6 +91,7 @@ class Document:
         self.body = []
         self.lists = []
         self.media = []
+        self.charts = []
         self.illustrated = False
         self.review = False
         self.bookmark = 0
@@ -210,8 +211,33 @@ class Document:
         inner = self.paragraph(inner=text, prop=border("top", "CCD9E3", 6, 4) + tabs, after=0, spacing=240)
         return f'<w:ftr xmlns:w="{W}">{inner}</w:ftr>'
 
+    def chart(self, spec):
+        title = spec.get("title")
+        if title:
+            self.body.append(self.paragraph(inner=run(title, 21, INK, True), keep=True, after=55))
+        height = min(self.width * 3 // 5, 4350 if self.fmt.specification else 6000)
+        try:
+            assets = report_visuals.office_chart(spec, self.width, height) if len(self.charts) < 32 else None
+        except Exception:
+            # The optional Office renderer must never prevent the measurements from being saved.
+            assets = None
+        if not assets:
+            self.table(report_visuals.chart_table(spec), "chart", literal=True)
+            return
+        self.charts.append(assets)
+        number = len(self.charts)
+        chart_ns = NS + "drawingml/2006/chart"
+        description = title or faithful.KIND_WORD[spec["type"]]
+        drawing = (f'<w:r><w:drawing><wp:inline xmlns:wp="{NS}drawingml/2006/wordprocessingDrawing" '
+                   f'xmlns:a="{NS}drawingml/2006/main" xmlns:c="{chart_ns}" xmlns:r="{REL[:-1]}">'
+                   f'<wp:extent cx="{self.width * 635}" cy="{height * 635}"/>'
+                   f'<wp:docPr id="{1000 + number}" name="차트 {number}" descr="{esc(description)}"/>'
+                   f'<a:graphic><a:graphicData uri="{chart_ns}"><c:chart r:id="rIdChart{number}"/>'
+                   '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>')
+        self.body.append(self.paragraph(inner=drawing, align="center", spacing=240, after=75))
+
     def picture(self, lang, source):
-        if lang not in ("diagram", "mermaid") or len(self.media) >= 32:
+        if lang not in diagram_svg.LANGS or len(self.media) >= 32:
             return False
         from . import report_diagram
         rendered = report_diagram.render(lang, source)
@@ -259,7 +285,7 @@ class Document:
                                         after=95 if fmt.specification else 62 if main else 40, spacing=282,
                                         prop=prop, page=page, inner=inner))
 
-    def text(self, b):
+    def text(self, b, *, keep=False):
         fmt = self.fmt
         lead = b.first and b.part in ("lead", "question")
         size = 22 if fmt.engineering else (28 if fmt.key in ("executive", "slides") else 24) if lead else 22
@@ -274,7 +300,7 @@ class Document:
         elif fmt.key == "paper" and not b.first:
             prop = '<w:ind w:firstLine="220"/>'
         self.body.append(self.paragraph(b.label, style="Lead" if lead else "Normal", size=size, bold=lead, prop=prop,
-                                        indent=indent, before=45 if self.body and self.body[-1] == "</w:tbl>" else 0,
+                                        indent=indent, keep=keep, before=45 if self.body and self.body[-1] == "</w:tbl>" else 0,
                                         after=85 if fmt.compact else 75, spacing=326 if fmt.key == "paper" else 305))
 
     def prose(self, found, quoted=False):
@@ -311,7 +337,7 @@ class Document:
             self.body.append(self.paragraph(line.expandtabs(4), style="Code", size=18, after=0,
                                             spacing=270, prop=shade("EFF2F5")))
 
-    def table(self, data, role, *, split=False):
+    def table(self, data, role, *, split=False, literal=False):
         # A wide table cannot fit on portrait A4 without shrinking its values below reading size.
         # Keep the original row key and column alignment on each group.
         if len(data["head"]) > 7:
@@ -321,7 +347,7 @@ class Document:
                 if start > 1:
                     self.body.append(self.paragraph("표 계속", style="Caption", size=18, color=MUTED, keep=True))
                 self.table({"head": group(data["head"]), "align": group(data["align"]),
-                            "rows": [group(row) for row in data["rows"]]}, role, split=True)
+                            "rows": [group(row) for row in data["rows"]]}, role, split=True, literal=literal)
             return
         header = data["head"]
         rows = data["rows"]
@@ -330,7 +356,8 @@ class Document:
         metric = (not split and role == "metrics" and len(header) == 2 and 1 <= len(rows) <= 5 and
                   all(v and len(v) <= 22 for row in rows for v in row))
         if metric:
-            self.body.append(self.paragraph(" / ".join(header), style="Caption", size=18, color=MUTED, keep=True, after=35))
+            if not literal:
+                self.body.append(self.paragraph(" / ".join(header), style="Caption", size=18, color=MUTED, keep=True, after=35))
             header, values = zip(*rows)
             rows = [values]
         count = len(header)
@@ -387,7 +414,8 @@ class Document:
                     color, bold = fmt.accent, True
                 self.body.append(f'<w:tc><w:tcPr><w:tcW w:w="{widths[j]}" w:type="dxa"/>{shade(fill)}'
                                  '<w:vAlign w:val="center"/></w:tcPr>')
-                self.body.append(self.paragraph(cell, size=size, color=color, bold=bold, align=align, spacing=280,
+                inner = run(cell, size, color, bold) if literal else ""
+                self.body.append(self.paragraph(cell, inner=inner, size=size, color=color, bold=bold, align=align, spacing=280,
                                                 before=15, after=15, keep=not i or (together and i < len(rows))))
                 self.body.append("</w:tc>")
             self.body.append("</w:tr>")
@@ -407,8 +435,25 @@ class Document:
             self.outline(links)
         sections = 0
         attached = None
+        # Research may count figures already present in earlier sections toward the requested set.
+        research = any(b.kind == "section" and report_layout.HEAD_NUMBER.sub("", b.label) == "조사 결과 시각화"
+                       for b in items)
+        cards = []
         for i, b in enumerate(items):
             if i < intro or b is attached:
+                continue
+            visual = report_visuals.read(b)
+            if visual and b.data[0] == "kpi":
+                cards.append([str(visual["label"]), report_visuals.metric_text(visual["value"])])
+                if len(cards) < 4 and i + 1 < len(items):
+                    continue
+            if cards:
+                self.table({"head": ["항목", "값"], "rows": cards, "align": ["left", "right"]},
+                           "metrics", literal=True)
+                cards = []
+            if visual:
+                if b.data[0] == "chart":
+                    self.chart(visual)
                 continue
             if b.kind == "title":
                 self.title(b.label)
@@ -426,10 +471,14 @@ class Document:
             elif b.kind == "rows":
                 self.table(md.blocks(b.label)[0], b.part)
             elif b.kind == "code":
-                if not (self.fmt.engineering and self.picture(*b.data)):
+                draw = research or (self.fmt.engineering and b.data[0] in ("diagram", "mermaid"))
+                if not (draw and self.picture(*b.data)):
                     self.code(b.data[1])
             elif b.kind == "paragraph":
-                self.text(b)
+                # Keep an exported figure's descriptive heading on the same page as its values.
+                caption = (research and b.label.startswith("**") and b.label.endswith("**")
+                           and i + 1 < len(items) and items[i + 1].kind in ("figure", "table", "rows", "code"))
+                self.text(b, keep=caption)
             elif b.kind == "prose":
                 self.prose(b.data)
             elif b.anchor:
@@ -451,6 +500,8 @@ def build(items, links, fmt):
     if doc.media:
         defaults = ('<Default Extension="png" ContentType="image/png"/>'
                     '<Default Extension="svg" ContentType="image/svg+xml"/>')
+    if doc.charts:
+        defaults += '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>'
     if fmt.specification:
         types["footer1"] = "footer"
         extra.append(f'<Relationship Id="rIdFooter" Type="{REL}footer" Target="footer1.xml"/>')
@@ -463,6 +514,17 @@ def build(items, links, fmt):
                 filename = f"media/diagram-{i}.{ext}"
                 extra.append(f'<Relationship Id="rId{rid}" Type="{REL}image" Target="{filename}"/>')
                 package.writestr("word/" + filename, blob)
+        for i, (chart, workbook, rel_id) in enumerate(doc.charts, 1):
+            filename = f"charts/chart{i}.xml"
+            defaults += (f'<Override PartName="/word/{filename}" '
+                         'ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>')
+            extra.append(f'<Relationship Id="rIdChart{i}" Type="{REL}chart" Target="{filename}"/>')
+            package.writestr("word/" + filename, chart)
+            package.writestr(f"word/embeddings/data{i}.xlsx", workbook)
+            package.writestr(f"word/charts/_rels/chart{i}.xml.rels",
+                             f'<Relationships xmlns="{NS}package/2006/relationships">'
+                             f'<Relationship Id="{esc(rel_id)}" Type="{REL}package" Target="../embeddings/data{i}.xlsx"/>'
+                             '</Relationships>')
         package.writestr("[Content_Types].xml", f'<Types xmlns="{NS}package/2006/content-types">'
                          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
                          + defaults + "".join(f'<Override PartName="/word/{name}.xml" ContentType="{TYPE}{typ}+xml"/>'

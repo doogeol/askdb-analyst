@@ -795,13 +795,13 @@ function requiredDialog(project, cid) {
     count.textContent = `${n}개 선택`;
     all.disabled = n === inputs.length;
     clear.disabled = !n;
-    hint.textContent = n && level() === "off" ? "적용하면 시각화가 자동으로 켜집니다. 자료가 부족하면 그 이유를 안내합니다."
-      : "자료가 부족해 만들 수 없는 항목은 그 이유를 안내합니다.";
+    const enabled = n && level() === "off" ? "적용하면 시각화가 켜집니다. " : "";
+    hint.textContent = enabled + "자료가 부족한 항목은 질문과 답변의 구성이나 단어 수 등을 보여 줍니다.";
   }
   update();
   const dialog = openDialog({
     title: "필수 시각화 선택", cls: "vis-required", wide: true, guard: () => !apply.disabled,
-    body: [h("p", null, "이 대화의 다음 답변부터 자동 개수 제한보다 선택한 종류를 우선합니다. 같은 차트는 한 번만 그립니다."),
+    body: [h("p", null, "다음 답변부터 선택한 종류를 모두 그립니다. 차트(자동)와 개별 차트를 함께 고르면 각각 표시합니다."),
       h("div", { class: "vis-count" }, count, all, clear), options, hint],
     footer: [cancel, apply],
     onSubmit: () => busy(apply, async () => {
@@ -1623,7 +1623,7 @@ const NO_PINS = { mark: (node) => node };
 function visualCtx(cid, entry, pins, legacy) {
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   return {
-    chart: (spec) => chartCard(spec, false),
+    chart: (spec) => chartCard(spec, false, { numbered: false }),
     diagram: (code, lang, n) => (lang === "mindmap" ? mindmapNode(app, code, { chat: { cid, eid: entry.id } })
       : diagramNode(app, code, false, lang, { failed: (why) => diagramFailed(entry, code, lang, why, `vp${n}`) })),
     pin: (node, n) => pins.mark(node, { kind: "figure", n }, ".vp-acts"),
@@ -1641,6 +1641,18 @@ function context(cid, entry, pins = NO_PINS) {
   const entryUrl = `${url(cid)}/entries/${encodeURIComponent(entry.id)}`;
   return {
     codeBlock: (text, { lang }) => pins.mark(codeBlock(text, { lang, key: `${entry.id}-code-${blocks++}` }), { kind: "code", text }, ".codehead"),
+    layoutFigures: vplan.layoutFigures,
+    dataFigure: (lang, text) => {
+      const figure = vplan.dataFigure(lang, text, (spec) => chartCard(spec, true, { numbered: false }));
+      if (!figure) return null;
+      const key = `${entry.id}-code-${blocks++}`;
+      const source = h("details", { class: "vp-source", ontoggle: () => {
+        if (source.open && source.childElementCount === 1) {
+          source.append(pins.mark(codeBlock(text, { lang, key }), { kind: "code", text }, ".codehead"));
+        }
+      } }, summary("코드 보기", { "data-key": `${key}-source` }));
+      return h("div", { class: "vp-inline", "data-kind": lang }, figure, source);
+    },
     htmlPreview: (code, index) => pins.mark(appCard(`${entryUrl}/html/${index}`, code, `${entry.id}-html-${index}`, entry),
       { kind: "html", n: index }, ".preview-bar"),
     diagram: (code, lang) => {
@@ -2551,10 +2563,10 @@ function draw(box) {
 const drawCharts = () => items.querySelectorAll(".figure>.chart").forEach(draw);
 
 // No card (design §5.4): the caption above ("그림 1. …"), the plot, nothing around them.
-function chartCard(spec, table) {
+function chartCard(spec, table, { numbered = true } = {}) {
   const box = h("figure", { class: "chart" });
   box.table = table;
-  box.spec = { ...spec, title: `그림 1. ${spec.title || "조회 결과"}` };
+  box.spec = numbered ? { ...spec, title: `그림 1. ${spec.title || "조회 결과"}` } : spec;
   widths.observe(box);
   return h("div", { class: "figure" }, box);
 }

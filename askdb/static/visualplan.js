@@ -39,6 +39,67 @@ function cleanChart(spec) {
   return out;
 }
 
+// Top-level report and chat fences carry exported values, not a request to query a database.
+// Reject malformed measurements rather than silently dropping points or displaying a partial series.
+export function dataFigure(lang, text, chart) {
+  if (text.length > 128 * 1024) return null;
+  let spec;
+  try { spec = JSON.parse(text); } catch { return null; }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+  if (lang === "kpi") {
+    const label = str(spec.label, 200), value = str(spec.value, 200);
+    return label.trim() && value.trim() ? kpiNode({ tiles: [{ label, value }] }) : null;
+  }
+  const { x, xv, series } = spec, type = spec.type || spec.kind;
+  if (!CHART_TYPES.includes(type) || !Array.isArray(x) || !x.length || x.length > CAPS.points ||
+      x.some((v) => typeof v !== "string" && !Number.isFinite(v)) ||
+      !Array.isArray(series) || !series.length || series.length > CAPS.series) return null;
+  for (const s of series) {
+    if (!Array.isArray(s?.values) || s.values.length !== x.length || !s.values.some(Number.isFinite) ||
+        s.values.some((v) => v !== null && !Number.isFinite(v))) return null;
+  }
+  if (type === "stacked" && series.length < 2) return null;
+  if (type === "donut" && (series.length !== 1 || series[0].values.some((v) => v < 0) ||
+      !series[0].values.some((v) => v > 0))) return null;
+  if (type === "scatter") {
+    const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i;
+    if (xv === undefined && x.some((v) => !decimal.test(String(v).trim()))) return null;
+    const axis = xv === undefined ? x.map(Number) : xv;
+    if (!Array.isArray(axis) || axis.length !== x.length || !axis.every(Number.isFinite)) return null;
+    spec.xv = axis;
+  }
+  const safe = cleanChart({ ...spec, type });
+  safe.title = str(spec.title);
+  return chart(safe);
+}
+
+// An export puts each KPI in its own fence. Keep neighbours together and retain the individual code toggles.
+// A report can put its numbered caption between the bold title and the graphic. Keep the SVG title accessible.
+export function layoutFigures(nodes) {
+  const out = [];
+  let row;
+  for (const node of nodes) {
+    const inline = node?.classList?.contains("vp-inline");
+    if (inline && node.dataset.kind === "kpi") {
+      if (!row) {
+        row = h("div", { class: "vp-tiles" });
+        out.push(row);
+      }
+      row.append(node);
+      continue;
+    }
+    row = null;
+    if (inline) {
+      const box = node.querySelector(".chart");
+      let caption = out.at(-1);
+      if (caption?.tagName === "P" && /^그림 \d+( · |$)/.test(caption.textContent)) caption = out.at(-2);
+      if (box?.spec?.title && caption?.textContent?.trim() === box.spec.title.trim()) box.classList.add("vp-titled");
+    }
+    out.push(node);
+  }
+  return out;
+}
+
 function cleanTable(table) {
   if (!table || typeof table !== "object") return null;
   const columns = list(table.columns, CAPS.columns).map((c) => str(c, 80));

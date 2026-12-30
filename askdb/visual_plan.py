@@ -1,8 +1,7 @@
 """The planner of 자동 시각화 (docs/design-auto-visuals.md): it reads a finished answer (the SQL result, the Markdown
 tables, the lists and the prose) and decides which figures to draw, with no model call. `plan` is a pure function:
-the same arguments give the same plan except `ms`. Every number of a figure is a cell of the result or of the
-answer's own table or list (`visuals.to_number` is the only converter); every label of a drawing is a clipped part
-of the answer's words. Nothing here invents a value (design section E).
+the same arguments give the same plan except `ms`. Measurements come from the result or the answer's table
+or list. Explicit choices may also use an existing chart or structured data in the question (design section E).
 
 The stored shape is `entry["visual_plan"]` (design section A); the page, the 근거 panel, the exports and the
 dashboard pins all read it.
@@ -267,8 +266,11 @@ def _empty(value) -> bool:
 def _number(value):
     """(ok, number or None): None for empty, the number visuals.to_number reads, ok False when it refuses."""
     try:
-        return True, visuals.to_number(value)
-    except (ValueError, TypeError):
+        number = visuals.to_number(value)
+        if number is not None and not math.isfinite(number):
+            return False, None
+        return True, number
+    except (ValueError, TypeError, OverflowError):
         return False, None
 
 
@@ -292,13 +294,14 @@ def _unit_of(name: str, cells: list) -> str:
     return units.pop() if len(units) == 1 and units != {""} else (_header_unit(name) if not units - {""} else "")
 
 
-def _mixed_units(cells: list) -> bool:
-    units = set()
-    for v in cells:
-        if isinstance(v, str) and (match := _NUM.fullmatch(v.strip())):
-            unit = (match[1] or "") + (match[2] or "")
-            if unit:
-                units.add(unit)
+def _mixed_units(name: str, cells: list) -> bool:
+    """A bare cell can inherit the header's unit but not an adjacent cell's unit."""
+    header = _header_unit(name)
+    units = {header} if header else set()
+    for value in cells:
+        m = _NUM.fullmatch(value.strip()) if isinstance(value, str) else None
+        unit = (m[1] or "") + (m[2] or "") if m else ""
+        units.add(unit or header)
     return len(units) > 1
 
 
@@ -363,7 +366,7 @@ def analyze(columns, rows) -> list[Col]:
             col.kind = "time"
         elif any(all(rx.match(str(v).strip()) for v in real) for rx in _ORDINALS.values()):
             col.kind = "ordinal"
-        elif numeric and _mixed_units(real):
+        elif numeric and _mixed_units(col.name, real):
             col.kind = "mixed"
         elif numeric:
             col.kind = "number"
@@ -915,6 +918,8 @@ def _histogram(values: list):
         return None
     bins = min(12, math.ceil(math.sqrt(len(values))))
     raw = (hi - lo) / bins
+    if not math.isfinite(raw) or raw < 1e-300:
+        return None
     mag = 10 ** math.floor(math.log10(raw))
     step = next(m * mag for m in (1, 2, 2.5, 5, 10) if raw <= m * mag + 1e-12)
     start = math.floor(lo / step + 1e-12) * step
@@ -1780,12 +1785,16 @@ def bad_label(label: str) -> bool:
     return bool(_PARTICLE.search(label)) and not is_time_value(label)
 
 
+# Only trailing citations may be removed from a measurement. "12[S1]4" is not 124.
+_SOURCE_SUFFIX = re.compile(r"(?:\[S?[1-9]\d{0,5}(?:\s*,\s*S?[1-9]\d{0,5})*\]\s*){1,8}$")
+
+
 def _label_values(texts: list[str]):
     """[(label, raw value)] when every line is 'label: number'; else None."""
     out = []
     for t in texts:
         s = md.plain(_IMG.sub("", t)).strip()
-        s = _CITE.sub("", s).strip()
+        s = _SOURCE_SUFFIX.sub("", s).strip()
         m = _LISTNUM.match(s) or _LISTNUM2.match(s)
         if not m:
             return None
@@ -1798,24 +1807,26 @@ def _label_values(texts: list[str]):
 
 def _list_chart(ctx: Ctx, pairs, number: int):
     """A chart of 'label: number' items: the table shapes with the list as source."""
-    cols = ["항목", "값"]
+    tab = _list_tab(ctx, pairs, number)
+    if tab is None:
+        return [], "건너뜀: 값의 단위나 항목 이름을 확인할 수 없음"
+    ctx.list_tables.append(tab)
+    found, why = shapes(ctx, tab, wide_ok=False)
+    found = [f for f in found if f["kind"] == "chart"]
+    return found, (None if found else why or "건너뜀: 그릴 수 있는 모양이 아님")
+
+
+def _list_tab(ctx: Ctx, pairs, number: int):
     values = [v for _, v in pairs]
     tab = Tab([ctx.cap("항목", "item"), ctx.cap("값", "value")], [[l, v] for l, v in pairs], _where("list", number))
     num = tab.cols[1]
     if all(is_time_value(l) for l, _ in pairs):
         tab.cols[0].kind = "time"
-    if num.kind != "number" or tab.cols[0].kind in ("number", "secret"):
-        return [], "건너뜀: 값의 단위가 달라 숫자로 읽을 수 없음"
     units = {re.sub(r"[\d,.\s+-]", "", v) for v in values}
-    if len(units) > 1:
-        return [], "건너뜀: 값의 단위가 서로 다름"
-    labels = tab.cols[0]
-    if labels.kind not in ("time", "category", "ordinal"):
-        return [], "건너뜀: 항목 이름이 반복됨"
-    ctx.list_tables.append(tab)
-    found, why = shapes(ctx, tab, wide_ok=False)
-    found = [f for f in found if f["kind"] == "chart"]
-    return found, (None if found else why or "건너뜀: 그릴 수 있는 모양이 아님")
+    if (num.kind != "number" or len(units) != 1
+            or tab.cols[0].kind not in ("time", "category", "ordinal")):
+        return None
+    return tab
 
 
 def _wave_fig(ctx: Ctx, head: list, rows: list, number: int):
@@ -1843,6 +1854,8 @@ def _wave_fig(ctx: Ctx, head: list, rows: list, number: int):
 def _md_figs(ctx: Ctx, tab_block: dict, number: int, result):
     head = [md.plain(c).strip() for c in tab_block["head"]]
     rows = [[md.plain(c).strip() for c in row] for row in tab_block["rows"]]
+    if any(_secret(c) for c in head):
+        return [], "건너뜀: 민감한 열"
     if result and _same_table(head, rows, result):
         return [], "건너뜀: SQL 결과와 같은 표"
     wave = _wave_fig(ctx, head, rows, number)
@@ -2083,8 +2096,10 @@ def plan(text, result, chart, question, level, settings, target=None, want=None,
     required = visuals.required_of({"visual_required": required}) if target is None and not want else []
     if required:
         # A required figure is shown in the answer, outside the opt-in evidence panel.
-        if not _valid_result(result) or result_is_secret({"result": result}):
+        if result_is_secret({"result": result}):
             result = chart = None
+        elif not _valid_result(result):
+            result = None
         types = default_types()
     P = params(level, forced or bool(required), target, settings, want)
     text = _IMG.sub("", md.unmarked(text))
@@ -2406,7 +2421,7 @@ def _fit_size(plan_: dict) -> None:
         if plan_.get("requests"):
             from .visual_required import _kind
             for item in plan_["requests"]:
-                if (item["type"] in (_kind(gone), gone["type"])
+                if (item.get("status") == "added" and item["type"] in (_kind(gone), gone["type"])
                         and not any(item["type"] in (_kind(f), f["type"]) for f in plan_["figures"])):
                     item.update(status="missing", reason="그림이 저장 용량을 초과했습니다. 자료 범위를 줄여 주세요.")
         plan_["decisions"].append({"what": gone["source"]["label"], "made": None, "why": "건너뜀: 저장 크기 제한"})
@@ -2425,6 +2440,18 @@ def warm() -> None:
         pass
 
 
+def _required_answer(text, result, chart, question, level, settings, required, *, forced=False):
+    """The answer hook and a whole-answer redraw use exactly the same sources and fallback."""
+    from . import visual_complete, visual_required
+
+    try:
+        made = plan(text, result, chart, question, level, settings, forced=forced, required=required)
+    except Exception:
+        made = visual_required.failed(required, level, "그림을 만들지 못했습니다. 시각화 만들기로 다시 시도하세요.")
+        made["forced"] = forced
+    return visual_complete.fill(made, text=text, question=question, required=required)
+
+
 def hook(project, hub, ask, found) -> dict:
     """`ctx.answer_hooks`: the plan of the answer, stored with it (never changes the answer's own text)."""
     from . import backends
@@ -2436,14 +2463,13 @@ def hook(project, hub, ask, found) -> dict:
     required = visuals.required_of(getattr(ask, "entry", None))
     if level == "off" and not required:
         return {}
+    args = (getattr(found, "text", "") or "", getattr(found, "result", None), getattr(found, "chart", None),
+            getattr(ask, "question", "") or "", level, settings)
+    if required:
+        return {"visual_plan": _required_answer(*args, required)}
     try:
-        return {"visual_plan": plan(getattr(found, "text", "") or "", getattr(found, "result", None),
-                                    getattr(found, "chart", None), getattr(ask, "question", ""), level, settings,
-                                    required=required)}
+        return {"visual_plan": plan(*args)}
     except Exception:
-        if required:
-            from . import visual_required
-            return {"visual_plan": visual_required.failed(required, level, "그림을 만들지 못했습니다. 시각화 만들기로 다시 시도하세요.")}
         return {}
 
 
@@ -2453,8 +2479,11 @@ def forced(entry: dict, settings: dict, target=None, want=None) -> tuple[dict, i
     old = entry.get("visual_plan") if isinstance(entry.get("visual_plan"), dict) else None
     level = entry.get("visuals") if entry.get("visuals") in visuals.LEVELS else visuals.level_of(None, settings)
     required = visuals.required_of(entry)
-    made = plan(entry.get("text") or "", entry.get("result"), entry.get("chart"), entry.get("question"), level, settings,
-                target=target, want=want, forced=True, required=required)
+    args = (entry.get("text") or "", entry.get("result"), entry.get("chart"), entry.get("question") or "", level, settings)
+    if required and target is None and not want:
+        made = _required_answer(*args, required, forced=True)
+    else:
+        made = plan(*args, target=target, want=want, forced=True)
     if target is None:
         return made, len(made["figures"])
     base = old if old else {"v": VERSION, "level": level, "figures": [], "decisions": [], "ms": 0.0, "forced": True}

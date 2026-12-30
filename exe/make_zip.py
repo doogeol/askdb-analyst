@@ -51,6 +51,10 @@ def main() -> None:
     for name in ("LICENSE", "NOTICE"):
         shutil.copyfile(ROOT / name, folder / name)
 
+    skill = Path("skills/askdb-visuals/SKILL.md")
+    (folder / skill).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / skill, folder / skill)
+
     folders = [folder]
     app = dist / "askdb.app"
     if system == "macos" and app.is_dir():  # built when the desktop extra is installed (askdb.spec)

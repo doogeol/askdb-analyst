@@ -217,7 +217,9 @@ function drawChart(root, tip, spec, opts) {
     const compact = Math.max(Math.abs(yt.lo), Math.abs(yt.hi)) >= 1e4;
     const fmt = new Intl.NumberFormat("ko", { notation: compact ? "compact" : "standard", maximumFractionDigits: 2 });
     const tickTexts = [];
-    for (let v = yt.lo; v <= yt.hi + yt.step / 2; v += yt.step) tickTexts.push([v, fmt.format(Math.abs(v) < yt.step / 1e6 ? 0 : v)]);
+    for (let v = yt.lo; tickTexts.length < 16 && v <= yt.hi + yt.step / 2; v += yt.step) {
+      tickTexts.push([v, fmt.format(Math.abs(v) < yt.step / 1e6 ? 0 : v)]);
+    }
     const L = Math.max(36, Math.ceil(Math.max(...tickTexts.map(([, t]) => wide(t, 12)))) + 14);
     const scatterOne = kind === "scatter" && count === 1;
     const T = scatterOne ? 28 : 16;
@@ -253,7 +255,7 @@ function drawChart(root, tip, spec, opts) {
     const x = (v) => L + ((W - L - R) * (v - xt.lo)) / (xt.hi - xt.lo);
     const every = Math.max(1, Math.ceil(((xt.hi - xt.lo) / xt.step + 1) / Math.max(2, Math.floor((W - L - R) / 72))));
     let j = 0;
-    for (let v = xt.lo; v <= xt.hi + xt.step / 2; v += xt.step, j++) {
+    for (let v = xt.lo; j < 16 && v <= xt.hi + xt.step / 2; v += xt.step, j++) {
       if (j % every) continue;
       make("text", { class: "ch-tick", x: x(v), y: H - B + 20, "text-anchor": "middle" }, plot).textContent = xfmt.format(Math.abs(v) < xt.step / 1e6 ? 0 : v);
     }
@@ -506,7 +508,11 @@ drawChart.ticks = function (values, zero) {
   const finite = values.filter((v) => typeof v === "number" && isFinite(v));
   let lo = finite.length ? Math.min(...finite) : 0, hi = finite.length ? Math.max(...finite) : 1;
   if (zero) { lo = Math.min(0, lo); hi = Math.max(0, hi); }
-  if (hi === lo) { if (zero || lo === 0) hi = lo + 1; else { const pad = Math.abs(lo) / 10 || 1; lo -= pad; hi += pad; } }
+  // Adjacent floating-point readings can make a quarter of their range too small to advance a tick.
+  if (hi - lo <= 8 * Number.EPSILON * Math.max(Math.abs(lo), Math.abs(hi))) {
+    if (zero || lo === 0) hi = lo + 1;
+    else { const pad = Math.abs(lo) / 10 || 1; lo -= pad; hi += pad; }
+  }
   const raw = (hi - lo) / 4, mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
   return { lo: Math.floor(lo / step + 1e-9) * step, hi: Math.ceil(hi / step - 1e-9) * step, step };

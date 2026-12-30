@@ -82,6 +82,8 @@ def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
     chat = c.get(f"{API}/chats/{cid}").json()
     entry = chat["entries"][-1]
     assert entry["research"] == rid and entry["id"] == shown["entry"] and "## 출처 목록" in entry["text"]
+    assert entry["text"].count("```chart\n") == 8 and entry["chart"] is None
+    assert "## 조사 결과 시각화" in entry["text"] and "```kpi" in entry["text"]
     assert entry["digest"].startswith("[딥리서치 보고서]") and entry["sql"] and entry["result"]["rows"] == [[100]]
     ledger = c.get(f"{API}/research/{rid}/ledger").json()["sources"]
     assert ledger[0]["id"] == "S1" and {s["kind"] for s in ledger} >= {"doc", "sql"}
@@ -89,6 +91,9 @@ def test_a_research_from_the_chat_to_its_report_entry(c, fake, project):
     assert report.status_code == 200 and report.text.startswith("# ") and "attachment" in report.headers["content-disposition"]
     wiki = send(c, "POST", f"{API}/research/{rid}/wiki")
     assert wiki.status_code == 200 and wiki.json()["folder"] == "노트/딥리서치" and not wiki.json()["already"], wiki.text
+    saved = (project.wiki / wiki.json()["path"]).read_text(encoding="utf-8")
+    assert saved.count("```chart") == 8 and "```wave" in saved and "```kpi" in saved
+    assert "조사 결과 시각화" in report.text and report.text.count("```chart") == 8
     assert (project.wiki / wiki.json()["path"]).is_file()  # made at once: no proposal to confirm
     entry = c.get(f"{API}/chats/{cid}").json()["entries"][-1]
     assert entry["wiki_sent"]["path"] == wiki.json()["path"] and not entry.get("wiki_notes") and entry["research"] == rid
@@ -521,3 +526,38 @@ def test_research_rejects_invalid_override_and_blocked_default(c, project):
     denied = send(c, "POST", f"{API}/research", body)
     assert denied.status_code == 409 and denied.json()["code"] == "connection_unavailable"
     assert not research.list_ids(project)
+
+
+def test_plan_and_completed_report_become_actionable_only_after_reader_cleanup(c, monkeypatch):
+    import asyncio
+    import contextlib
+    import threading
+
+    original = read_snapshot.use
+    cleaning = threading.Event()
+    release = threading.Event()
+
+    @contextlib.asynccontextmanager
+    async def slow_cleanup(project, hub):
+        async with original(project, hub) as reader:
+            yield reader
+            cleaning.set()
+            await asyncio.to_thread(release.wait, 8)
+
+    monkeypatch.setattr(read_snapshot, "use", slow_cleanup)
+    cid = new_chat(c)
+    made = send(c, "POST", f"{API}/research", {"chat": cid, "question": "환불 규정 비교"})
+    rid = made.json()["research"]["id"]
+    for pending, ready in [("planning", "waiting_plan"), ("running", "done")]:
+        try:
+            assert cleaning.wait(5)
+            shown = c.get(f"{API}/research/{rid}").json()["research"]
+            assert shown["status"] == pending
+        finally:
+            release.set()
+        until(c, rid, {ready})
+        if ready == "waiting_plan":
+            cleaning.clear()
+            release.clear()
+            assert send(c, "POST", f"{API}/research/{rid}/approve").status_code == 200
+    assert send(c, "DELETE", f"{API}/research/{rid}").status_code == 200

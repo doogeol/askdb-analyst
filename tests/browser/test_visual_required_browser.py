@@ -56,8 +56,10 @@ def test_choose_required_in_plain_chat(tmp_path, monkeypatch, width):
         page.wait("document.querySelector('.answer .vp-requests')?.offsetWidth")
         saved = chats.ChatStore(project).entries(cid)[-1]
         assert saved["visual_required"] == ["chart", "table", "flow", "wave"]
-        assert page.evaluate("document.querySelectorAll('.answer .vp-fig').length") == 2
-        assert page.evaluate("document.querySelector('.answer .vp-missing').innerText.includes('신호 파형')")
+        assert page.evaluate("document.querySelectorAll('.answer .vp-fig').length") == 3
+        assert page.evaluate("document.querySelector('.answer .vp-summary').textContent") == "필수 시각화 4종 반영"
+        assert page.evaluate("!document.querySelector('.answer .vp-missing')")
+        page.wait("document.querySelector('.answer .wv-view img')?.naturalWidth")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.page("Page.reload", {})
         page.wait("document.querySelector('.answer .vp-summary')?.offsetWidth")

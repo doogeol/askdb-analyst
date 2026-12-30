@@ -2025,6 +2025,12 @@ class Engine:
         (store.dir / "slow.json").unlink(missing_ok=True)
         if self.spec:
             bodies = await asyncio.to_thread(feature_spec.research_sections, bodies)
+        from . import research_visuals
+        figures = await asyncio.to_thread(research_visuals.section, self.state["question"], summary, bodies,
+                                          plan["questions"], findings, listed, self.state.get("visual_required"))
+        if figures:
+            bodies.append(("조사 결과 시각화", figures))
+        self.state["embedded_visuals"] = True
         draft = rr.assemble(outline.get("title") or "", self.state["question"], summary, rr.findings_table(key), bodies,
                             rounds, "{methods}", gaps + [f"(답을 얻지 못함) {t}" for t in failed]
                             + [f"(조사하지 않음) {t}" for t in skipped],

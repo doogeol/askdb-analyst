@@ -5,6 +5,8 @@ visible, validated figure or a reason. Never turn an unrelated number into a mea
 """
 from __future__ import annotations
 
+import itertools
+import json
 import math
 import re
 
@@ -35,10 +37,20 @@ _NEEDS = {
 def _included(blocks, result, chart, required):
     """Only visible top-level Markdown, never an arbitrary code sample or a malformed fence."""
     found = {}
+    charts = []
     count = 0
     for block in blocks:
         if block["type"] == "table" and block.get("rows"):
             found["table"] = "answer"
+        if block["type"] == "code" and block.get("lang") in ("chart", "kpi"):
+            spec = parse_fence(block["lang"], block["text"])
+            if spec is not None:
+                if block["lang"] == "kpi":
+                    found["kpi"] = "answer"
+                else:
+                    found["chart"] = found[spec["type"]] = "answer"
+                    charts.append(spec)
+            continue
         if block["type"] != "code" or block.get("lang") not in vp.DRAWN or count >= visuals.MAX_FENCES:
             continue
         count += 1
@@ -60,14 +72,12 @@ def _included(blocks, result, chart, required):
     if result and result["rows"]:
         if len(result["columns"]) > 1 or len(result["rows"]) > 1:
             found.setdefault("table", "sql")
-        # agent.Answer.chart is already a drawable spec, not the report's x/y column names.
-        if isinstance(chart, dict) and chart.get("type") in vp.chart_layer.KINDS and isinstance(chart.get("x"), list):
-            series = chart.get("series")
-            if isinstance(series, list) and all(isinstance(s, dict) and isinstance(s.get("values"), list)
-                                                and len(s["values"]) == len(chart["x"]) for s in series) and any(
-                    type(v) in (int, float) and math.isfinite(v) for s in series for v in s["values"]):
-                found["chart"] = found[chart["type"]] = "sql"
-    return found
+    direct = _valid_chart(chart)
+    if direct:
+        # The page draws entry.chart independently of the SQL table.
+        found.setdefault("chart", "sql")
+        found.setdefault(direct["type"], "sql")
+    return found, direct, charts
 
 
 def _outline(ctx, blocks):
@@ -125,19 +135,105 @@ def _kind(c):
 _CHARTS = frozenset((*vp.chart_layer.KINDS, "histogram"))
 
 
+def _finite(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _label(value):
+    return _finite(value) or isinstance(value, str) and bool(value.strip())
+
+
+def _valid_chart(raw):
+    """Match the UI's chart fence validation before counting a figure as already visible."""
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("type") or raw.get("kind")
+    x, series = raw.get("x"), raw.get("series")
+    if not (isinstance(kind, str) and kind in vp.chart_layer.KINDS and isinstance(x, list) and 1 <= len(x) <= vp.MAX_ROWS
+            and all(isinstance(v, str) or _finite(v) for v in x) and isinstance(series, list)
+            and 1 <= len(series) <= vp.chart_layer.SERIES_MAX):
+        return None
+    chart = {"type": kind, "x": x, "series": [], "title": str(raw.get("title") or ""),
+             "xname": str(raw.get("xname") or "")}
+    for item in series:
+        if not isinstance(item, dict):
+            return None
+        values = item.get("values")
+        if (not isinstance(values, list) or len(values) != len(x)
+                or not all(v is None or _finite(v) for v in values)
+                or not any(v is not None for v in values)):
+            return None
+        chart["series"].append({"name": str(item.get("name") or ""), "values": values})
+    if kind == "scatter":
+        xv = raw.get("xv")
+        if "xv" not in raw:
+            decimal = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+            if any(isinstance(v, str) and not decimal.fullmatch(v.strip()) for v in x):
+                return None
+            try:
+                xv = [float(v) for v in x]
+            except (ValueError, OverflowError):
+                return None
+        if not isinstance(xv, list) or len(xv) != len(x) or not all(_finite(v) for v in xv):
+            return None
+        chart["xv"] = xv
+    if kind == "donut" and (len(series) != 1 or any(v is not None and v < 0 for v in values)
+                            or not any(v is not None and v > 0 for v in values)):
+        return None
+    if kind == "stacked" and len(series) < 2:
+        return None
+    if raw.get("folded"):
+        chart["folded"] = True
+    return chart
+
+
+def parse_fence(lang: str, text: str) -> dict | None:
+    """Read a visible chart or KPI from an answer or exported report. Reject malformed code samples."""
+    if lang not in ("chart", "kpi") or not isinstance(text, str) or len(text) > 128 * 1024:
+        return None
+    try:
+        raw = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if lang == "chart":
+        return _valid_chart(raw)
+    if isinstance(raw, dict) and _label(raw.get("label")) and _label(raw.get("value")):
+        return {"label": raw["label"], "value": raw["value"]}
+    return None
+
+
+def _chart_table(spec, source):
+    """Reuse the raw observations, never a folded 'other' slice or an inferred x measurement."""
+    if spec.get("folded"):
+        return None
+    names = [spec["xname"] or "항목"] + [s["name"] or f"계열 {i + 1}" for i, s in enumerate(spec["series"])]
+    if any(vp._secret(n) or len(n) > 200 for n in names):
+        return None
+    cols = [spec.get("xv", spec["x"])] + [s["values"] for s in spec["series"]]
+    tab = vp.Tab(names, list(zip(*cols)), source)
+    if spec["type"] != "scatter" and tab.cols[0].kind == "number":
+        tab.cols[0].kind = "category"
+    return tab
+
+
 def _chart_choices(ctx, tab, needed):
-    """Derive each explicitly requested view from the same measurements, without a model round-trip."""
-    measures = [c for c in tab.cols if c.kind == "number"
-                and any(x is not None for x in c.nums)
-                and all(x is None or math.isfinite(x) for x in c.nums)]
+    """Each requested chart gets a suitable set of columns from the same observations."""
+    measures = [c for c in tab.cols if c.kind == "number"]
+    for col in measures:
+        if col.unit and not vp._header_unit(col.name):
+            col.name = f"{col.name} ({col.unit})"
     if not measures:
         return
-    axis = next((c for c in tab.cols if c.kind in ("time", "ordinal", "category", "index")
-                 and c.distinct == tab.R), None)
+    labels = [c for c in tab.cols if c.kind in ("time", "ordinal", "category", "index") and c.distinct == tab.R]
+    axis = next((c for c in labels if c.kind == "time"), labels[0] if labels else None)
     x = vp._label_strings(tab, axis) if axis else [str(i + 1) for i in range(tab.R)]
     name = axis.name if axis else ctx.cap("행 순서", "Row")
     order = (vp._sorted_time(x) if axis and axis.kind == "time" else None) or list(range(tab.R))
-    primary = measures[0]
 
     def figure(kind, spec, title):
         return vp.cand(ctx, kind, tab.src, title + vp._suffix(ctx, tab), {"spec": spec}, 0,
@@ -145,97 +241,123 @@ def _chart_choices(ctx, tab, needed):
 
     if "kpi" in needed:
         # Cite actual cells, not a new unlabelled sum/average over possibly unrelated rows.
-        i = next(i for i in reversed(order) if primary.nums[i] is not None)
+        i = next(i for i in reversed(order) if any(c.nums[i] is not None for c in measures))
         tiles = [{"label": c.name, "value": vp._shown(tab.rows[i][c.idx])}
                  for c in measures if c.nums[i] is not None][:6]
         caption = ctx.cap("핵심 수치", "Key figures") + (" · " + vp._whole(x[i]) if tab.R > 1 else "")
         yield vp.cand(ctx, "kpi", tab.src, caption, {"tiles": tiles}, 0, "원본 행의 핵심 수치")
-    if tab.R < 2:
+    measures = [c for c in measures if sum(v is not None for v in c.nums) >= 2]
+    if not measures:
         return
-    if "scatter" in needed and len(measures) >= 2:
-        y = measures[1]
-        pairs = [(a, b) for a, b in zip(primary.nums, y.nums) if a is not None and b is not None]
-        if len(pairs) >= 2:
-            xv, yv = map(list, zip(*pairs))
-            spec = vp._spec("scatter", "", [vp.fmt(v) for v in xv], [{"name": y.name, "values": yv}], primary.name, xv=xv)
-            yield figure("scatter", spec, f"{primary.name} × {y.name}")
+    if "scatter" in needed:
+        for a, b in itertools.combinations(measures, 2):
+            pairs = [(v, w) for v, w in zip(a.nums, b.nums) if v is not None and w is not None]
+            if len(pairs) >= 2:
+                xv, yv = map(list, zip(*pairs))
+                spec = vp._spec("scatter", "", [vp.fmt(v) for v in xv], [{"name": b.name, "values": yv}], a.name, xv=xv)
+                yield figure("scatter", spec, f"{a.name} × {b.name}")
+                break
     if "histogram" in needed:
-        values = [v for v in primary.nums if v is not None]
-        if len(values) >= 2 and min(values) < max(values) and math.isfinite(max(values) - min(values)):
-            bins, counts = vp._histogram(values)
-            spec = vp._spec("bar", "", bins, [{"name": ctx.cap("건수", "Count"), "values": counts}], primary.name)
-            yield figure("histogram", spec, ctx.cap(f"{primary.name} 분포 ({len(values)}건)", f"{primary.name} distribution"))
-    if sum(v is not None for v in primary.nums) < 2:
-        return
+        for c in measures:
+            values = [v for v in c.nums if v is not None]
+            histogram = vp._histogram(values)
+            if histogram:
+                bins, counts = histogram
+                spec = vp._spec("bar", "", bins, [{"name": ctx.cap("건수", "Count"), "values": counts}], c.name)
+                yield figure("histogram", spec, ctx.cap(f"{c.name} 분포 ({len(values)}건)", f"{c.name} distribution"))
+                break
     total = re.compile(r"^(합계|총계|전체|총합|total|sum)(?:$|[ (])", re.I)
     if "donut" in needed and axis and not tab.cut and not any(total.match(n) for n in x):
+        primary = measures[0]
         vals = primary.nums
-        if all(v is not None and v >= 0 for v in vals) and sum(vals) > 0 and (
+        if all(v is not None and v >= 0 for v in vals) and 0 < sum(vals) < math.inf and (
                 primary.unit != "%" or 99 <= sum(vals) <= 101):
             labels, values, folded = vp.chart_layer.fold(x, vals)
             spec = vp._spec("donut", "", [vp._whole(s) for s in labels],
                             [{"name": primary.name, "values": values}], name, folded=folded or None)
             yield figure("donut", spec, ctx.cap(f"{primary.name} 구성", f"{primary.name} share"))
+    if "chart" in needed:
+        needed = needed | {"line" if axis and axis.kind == "time" else "bar"}
     for kind in ("bar", "line", "area", "stacked"):
         if kind not in needed:
             continue
-        group = vp._groups(measures)[0]
-        if kind == "stacked":
-            parts = vp._total_split(measures, order) if len(measures) >= 3 else None
-            group = parts or [c for c in measures if not total.match(c.name)][:8]
-            if len(group) < 2 or len({c.unit for c in group}) != 1:
-                continue
-            if any(v is None or v < 0 for c in group for v in c.nums):
-                continue
-            if group[0].unit == "%" and any(not 99 <= sum(v) <= 101 for v in zip(*(c.nums for c in group))):
-                continue
-        if kind == "area" and any(v is not None and v < 0 for c in group for v in c.nums):
+        eligible = measures
+        if kind in ("area", "stacked"):
+            eligible = [c for c in measures if all(v is None or v >= 0 for v in c.nums)]
+        if not eligible:
             continue
+        group = [c for c in vp._groups(eligible)[0] if c.unit == eligible[0].unit]
+        if kind == "stacked":
+            group = []
+            for unit in dict.fromkeys(c.unit for c in eligible):
+                same = [c for c in eligible if c.unit == unit and None not in c.nums]
+                parts = vp._total_split(same, order) if len(same) >= 3 else None
+                parts = parts or [c for c in same if not total.match(c.name)]
+                if not 2 <= len(parts) <= vp.chart_layer.SERIES_MAX:
+                    continue
+                if unit == "%" and any(not 99 <= sum(v) <= 101 for v in zip(*(c.nums for c in parts))):
+                    continue
+                group = parts
+                break
+            if not group:
+                continue
         labels = [vp._whole(x[i]) for i in order]
         series = [{"name": c.name, "values": [c.nums[i] for i in order]} for c in group]
         spec = vp._spec(kind, "", labels, series, name)
         yield figure(kind, spec, f"{vp.MADE[kind]} · {', '.join(c.name for c in group)}")
 
 
-def _table_diagrams(ctx, blocks, missing):
+def _preview(ctx, tab):
+    """A table in a question or chart is not yet a visible answer table."""
+    if not tab.R:
+        return None
+    rows = [[vp._cellout(v) for v in row[:vp.MAX_COLUMNS]] for row in tab.rows[:30]]
+    table = {"columns": tab.columns, "rows": rows, "bars": [], "spark": []}
+    title = tab.src["label"]
+    if len(rows) < tab.total:
+        title += ctx.cap(f" · 앞 {len(rows)}행", f" · first {len(rows)} rows")
+    return vp.cand(ctx, "matrix", tab.src, title, {"table": table}, 0, f"원자료 {len(rows)}행")
+
+
+def _table_diagrams(ctx, blocks, missing, *, question=False):
     """Read labelled logs, retaining their original row order and source."""
-    if not missing.intersection(_CHARTS | {"state", "sequence", "chart", "wave", "kpi"}):
-        return
     tables = []
-    if ctx.result:
+    if ctx.result and not question:
         tables.append((vp._where("sql"), ctx.result["columns"], ctx.result["rows"]))
-    for n, tab in enumerate(b for b in blocks if b["type"] == "table"):
+    for n, block in enumerate(b for b in blocks if b["type"] == "table"):
         if n >= vp.MAX_TABLES:
             break
-        tables.append((vp._where("md_table", n), tab["head"], tab["rows"]))
+        source = vp._where("md_table", n)
+        if question:
+            source = {**source, "label": f"질문에 붙인 표 {n + 1}"}
+        tables.append((source, block["head"], block["rows"]))
     for source, columns, rows in tables:
-        if ctx.over():
+        if not missing or ctx.over():
             break
-        names = [re.sub(r"[ _-]", "", md.plain(str(c)).lower()) for c in columns[:vp.MAX_COLUMNS]]
-        if any(vp._secret(n) for n in names):
+        sql = source["from"] == "sql"
+        if not sql:
+            columns = [md.plain(c).strip() for c in columns]
+        if any(vp._secret(c) for c in columns):
             continue
-
-        # A digital trace may be requested as both a waveform and a chart. The automatic
-        # planner normally stops at the first waveform and skips chart detection on it.
-        if "wave" in missing and source["from"] == "sql" and 2 <= len(rows) <= 64 and len(columns) <= 65:
+        if question and any(row and vp._secret(md.plain(row[0])) for row in rows[:vp.MAX_ROWS]):
+            continue
+        names = [re.sub(r"[ _-]", "", str(c).lower()) for c in columns[:vp.MAX_COLUMNS]]
+        if not sql:
+            rows = [[vp._SOURCE_SUFFIX.sub("", md.plain(c).strip()).strip() for c in row] for row in rows]
+        if "wave" in missing and 2 <= len(rows) <= 64 and len(columns) <= 65:
             data = [[str(value).strip() for value in row] for row in rows if isinstance(row, (list, tuple))]
             wave = vp._wave_fig(ctx, list(map(str, columns)), data, 0) if len(data) == len(rows) else None
             if wave:
                 wave["source"] = source
                 yield wave
-        if missing.intersection(_CHARTS | {"kpi"}):
-            if source["from"] == "md_table":
-                tab = vp.Tab([md.plain(c) for c in columns], [[md.plain(c) for c in row] for row in rows], source)
-            else:
-                tab = vp.Tab(columns, rows, source, bool(ctx.result.get("truncated")))
-            yield from _chart_choices(ctx, tab, missing)
-        if "chart" in missing and source["from"] == "md_table":
-            tab = vp.Tab([md.plain(str(c)) for c in columns],
-                         [[md.plain(c) for c in row] for row in rows], source)
-            for c in vp.shapes(ctx, tab, wide_ok=False)[0]:
-                if c["kind"] == "chart":
-                    yield c
-                    break
+        if missing.intersection(_CHARTS | {"chart", "kpi", "table", "timeline", "flow"}):
+            tab = vp.Tab(columns, rows, source, sql and bool(ctx.result.get("truncated")))
+            if question and "table" in missing:
+                yield _preview(ctx, tab)
+            if question and missing.intersection(("timeline", "flow")):
+                yield vp._text_table(ctx, tab)
+            if missing.intersection(_CHARTS | {"chart", "kpi"}):
+                yield from _chart_choices(ctx, tab, missing)
         if not missing.intersection(("state", "sequence")):
             continue
 
@@ -272,7 +394,40 @@ def _table_diagrams(ctx, blocks, missing):
                 yield fig
 
 
-def _extra(ctx, blocks, missing):
+def _supplement(ctx, direct, charts, missing):
+    """Fill gaps from structured data only. Neither question prose nor example code is an observation."""
+    if direct or charts:
+        for i, spec in enumerate(([direct] if direct else []) + charts):
+            if not missing.intersection(_CHARTS | {"chart", "kpi", "table"}) or ctx.over():
+                break
+            source = vp._where("sql") if spec is direct else {**vp._where("text", i), "label": "답의 차트"}
+            tab = _chart_table(spec, source)
+            if tab:
+                if "table" in missing:
+                    yield _preview(ctx, tab)
+                yield from _chart_choices(ctx, tab, missing)
+    if not missing or not ctx.question or ctx.over():
+        return
+    blocks = md.blocks(md.unmarked(ctx.question[:vp.MAX_TEXT]))
+    yield from _table_diagrams(ctx, blocks, missing, question=True)
+    for n, block in enumerate(b for b in blocks if b["type"] == "list"):
+        if n >= vp.MAX_LISTS or not missing.intersection(_CHARTS | {"chart", "kpi", "table"}) or ctx.over():
+            break
+        items = block["items"]
+        if not items or len(items) > vp.MAX_ROWS or any(item["level"] for item in items):
+            continue
+        pairs = vp._label_values([item["text"] for item in items])
+        if not pairs or len({k for k, _ in pairs}) != len(pairs) or any(vp._secret(k) for k, _ in pairs):
+            continue
+        tab = vp._list_tab(ctx, pairs, n)
+        if tab:
+            tab.src["label"] = f"질문의 목록 {n + 1}"
+            if "table" in missing:
+                yield _preview(ctx, tab)
+            yield from _chart_choices(ctx, tab, missing)
+
+
+def _extra(ctx, blocks, missing, direct, charts):
     """The same lines may legitimately describe both a sequence and a process."""
     if missing & {"tree", "mindmap", "table"}:
         items, root = _outline(ctx, blocks)
@@ -284,7 +439,7 @@ def _extra(ctx, blocks, missing):
                 yield fig
     yield from _table_diagrams(ctx, blocks, missing)
     for tab in ctx.list_tables:
-        if not missing.intersection(_CHARTS | {"kpi"}) or ctx.over():
+        if not missing.intersection(_CHARTS | {"kpi", "chart"}) or ctx.over():
             break
         yield from _chart_choices(ctx, tab, missing)
     lines = vp.prose_lines(ctx.text)
@@ -292,6 +447,7 @@ def _extra(ctx, blocks, missing):
                           ("state", vp.d_state), ("er", vp.d_er), ("timeline", vp.d_timeline)):
         if key in missing and not ctx.over():
             yield detector(ctx, lines).fig
+    yield from _supplement(ctx, direct, charts, missing)
 
 
 def failed(required, level, reason):
@@ -301,7 +457,7 @@ def failed(required, level, reason):
 
 def finish(ctx, sources, required, level, forced, notes):
     blocks = md.blocks(ctx.text)
-    included = _included(blocks, ctx.result, ctx.chart, required)
+    included, direct, charts = _included(blocks, ctx.result, ctx.chart, required)
     missing = set(required).difference(included)
     best = {}
     for src in sources:
@@ -313,11 +469,12 @@ def finish(ctx, sources, required, level, forced, notes):
             if key not in best or best[key]["_score"] < c["_score"]:
                 best[key] = c
     missing.difference_update(best)
-    for c in _extra(ctx, blocks, missing):
+    for c in _extra(ctx, blocks, missing, direct, charts):
         if not c:
             continue
         c["_score"] = vp._score(c, ctx, True)
-        for key in (c["type"], _kind(c)):
+        keys = ("chart", c["type"]) if c["kind"] == "chart" else (_kind(c),)
+        for key in keys:
             if key in missing:
                 best[key] = c
                 missing.remove(key)

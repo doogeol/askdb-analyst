@@ -80,12 +80,12 @@ def required_note(kinds: list[str], mode: str) -> str:
     lines = [f"{REQUIRED_HEAD} 이번 질문에만 아래 {len(kinds)}종을 각각 반드시 포함한다. "
              "빠른 답이나 자동 시각화의 개수 제한보다 이 선택을 우선한다. 짧은 결론 뒤에 유형별로 한 줄 설명과 실제 표 또는 그림을 넣는다.",
              "예시는 문법 참고용이다. 예시 값을 복사하거나 근거 없는 수치·관계·날짜·신호를 지어내지 않는다. "
-             "근거가 부족한 유형은 그 이름과 부족한 자료를 명시하고, 가능한 나머지는 모두 그린다."]
+             "항목의 누락 사유는 쓰지 않는다. 앱이 본문과 자료를 집계해 나머지 유형도 그린다."]
     if any(kind in _CHART_FORMATS for kind in kinds):
         source = "Markdown 표" if mode == "plain" else "report.sql 결과 표 또는 Markdown 표"
         lines.append(f"선택한 차트별로 그릴 데이터를 {source}에 담는다. 열 머리글에 단위를 쓰고 값은 숫자로 쓴다. "
                      "같은 원자료는 수치 표 하나로 여러 차트에 재사용할 수 있다. 앱에서 이 표로 차트를 그린다.")
-        chart = "자동 차트는 함께 선택한 세부 차트로 충족한다. 같은 차트를 중복해서 그리지 않는다."
+        chart = "자동 차트는 비교의 핵심을 요약한다. 같은 차트를 중복해서 그리지 않는다."
     for i, kind in enumerate(kinds, 1):
         lines.append(f"{i}) " + (chart if kind == "chart" else _REQUIRED_FORMATS[kind]))
     return "\n\n".join(lines)

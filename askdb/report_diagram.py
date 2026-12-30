@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from xml.etree import ElementTree as ET
 
-from . import diagram_svg, slide_plan, slide_preview, slide_theme
+from . import diagram_svg, look, slide_plan, slide_preview, slide_theme, svgraster, wave_base
 
 
 def standalone(picture):
@@ -13,10 +13,15 @@ def standalone(picture):
     for style in root.findall(ns + "style"):
         root.remove(style)
     palette = {**diagram_svg.TOKENS["light"], "paper": "#ffffff"}
+    wave = picture.scene.kind == "wave"
+    if wave:
+        palette.update({f"s{i}": c for i, c in enumerate(look.series("light"), 1)})
     for node in root.iter():
         node.tag = node.tag.removeprefix(ns)
-        key = node.attrib.pop("class", "").removeprefix("dg-")
-        rules = diagram_svg.LOOKS.get(key, {})
+        key = node.attrib.pop("class", "").removeprefix("wv-" if wave else "dg-")
+        rules = (wave_base.LOOKS if wave else diagram_svg.LOOKS).get(key, {})
+        if "opacity" in rules:
+            node.set("fill-opacity", str(rules["opacity"]))
         if "fill" in rules:
             node.set("fill", palette.get(rules["fill"], "none"))
         if "stroke" in rules:
@@ -35,10 +40,14 @@ def standalone(picture):
 
 
 def render(lang, source):
-    if lang not in ("diagram", "mermaid"):
+    if lang not in diagram_svg.LANGS:
         return None
     try:
         picture = diagram_svg.render(lang, source, theme="light", paper="#ffffff", view=1120)
+        if lang in ("wave", "mindmap"):
+            # These scenes use paths and curves outside the slide writer's graph model.
+            png, _, _ = svgraster.rasterise(standalone(picture).decode())
+            return picture, png
         # Use the same checked scene for a scalable Word picture and its compatibility bitmap.
         factor = min(1 / 70, 14 / picture.width, 8 / picture.height)
         size = picture.width * factor, picture.height * factor

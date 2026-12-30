@@ -24,6 +24,9 @@ def test_what_the_zip_holds(tmp_path, monkeypatch, system, app, with_tool):
     shutil.copy(ROOT / "exe" / "README.txt", tmp_path / "exe")
     for name in ("LICENSE", "NOTICE"):
         shutil.copy(ROOT / name, tmp_path)
+    skill = Path("skills/askdb-visuals/SKILL.md")
+    (tmp_path / skill).parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / skill, tmp_path / skill)
     dist = tmp_path / "dist"
     (dist / "askdb").mkdir(parents=True)
     (dist / "askdb" / "askdb").write_text("x")
@@ -41,11 +44,13 @@ def test_what_the_zip_holds(tmp_path, monkeypatch, system, app, with_tool):
     (archive,) = dist.glob("*.zip")
     with zipfile.ZipFile(archive) as z:
         names = z.namelist()
+        assert z.read("askdb/" + skill.as_posix()) == (ROOT / skill).read_bytes()
         for name in ("LICENSE", "NOTICE"):
             assert z.read("askdb/" + name) == (ROOT / name).read_bytes()
         assert "MITNC-1.0" in z.read("askdb/README.txt").decode("utf-8-sig")
     if system == "Linux":
         with tarfile.open(next(dist.glob("*.tar.gz"))) as archive_tar:
+            assert archive_tar.extractfile("askdb/" + skill.as_posix()).read() == (ROOT / skill).read_bytes()
             for name in ("LICENSE", "NOTICE"):
                 assert archive_tar.extractfile("askdb/" + name).read() == (ROOT / name).read_bytes()
     assert "askdb/README.txt" in names and "askdb/askdb" in names
