@@ -32,7 +32,7 @@ _NEEDS = {
 }
 
 
-def _included(blocks, result, chart):
+def _included(blocks, result, chart, required):
     """Only visible top-level Markdown, never an arbitrary code sample or a malformed fence."""
     found = {}
     count = 0
@@ -51,7 +51,10 @@ def _included(blocks, result, chart):
             continue
         kind = scene.kind
         if kind == "box":
-            kind = "tree"
+            # A diagram block can describe a chain or a hierarchy. Use a branching
+            # source to distinguish it from a linear process.
+            edges = re.findall(r"(?m)^\s*([\w.-]+)\s*->\s*", block["text"])
+            kind = "tree" if "flow" not in required or not edges or len(edges) != len(set(edges)) else "flow"
         if kind in _NEEDS:
             found[kind] = "answer"
     if result and result["rows"]:
@@ -280,6 +283,10 @@ def _extra(ctx, blocks, missing):
                 fig, _ = vp._tree_fig(ctx, items, root, 0, key == "mindmap")
                 yield fig
     yield from _table_diagrams(ctx, blocks, missing)
+    for tab in ctx.list_tables:
+        if not missing.intersection(_CHARTS | {"kpi"}) or ctx.over():
+            break
+        yield from _chart_choices(ctx, tab, missing)
     lines = vp.prose_lines(ctx.text)
     for key, detector in (("flow", vp.d_procedure), ("flow", vp.d_chain), ("sequence", vp.d_sequence),
                           ("state", vp.d_state), ("er", vp.d_er), ("timeline", vp.d_timeline)):
@@ -294,7 +301,7 @@ def failed(required, level, reason):
 
 def finish(ctx, sources, required, level, forced, notes):
     blocks = md.blocks(ctx.text)
-    included = _included(blocks, ctx.result, ctx.chart)
+    included = _included(blocks, ctx.result, ctx.chart, required)
     missing = set(required).difference(included)
     best = {}
     for src in sources:
@@ -316,6 +323,8 @@ def finish(ctx, sources, required, level, forced, notes):
                 missing.remove(key)
     # A specifically requested chart also fulfils “automatic chart” without duplicating the figure.
     explicit = next((best[k] for k in required if k in _CHARTS and k in best), None)
+    if not explicit and "chart" not in best:
+        explicit = best.get("kpi")
     if explicit and "chart" in required and "chart" not in included:
         best["chart"] = explicit
     decisions, figures, requests = list(notes), [], []

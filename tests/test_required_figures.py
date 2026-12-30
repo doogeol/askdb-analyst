@@ -221,3 +221,23 @@ def test_eighteen_types_keep_all_matching_figures_when_requested():
 
 def test_state_column_alias():
     assert statuses(make("| 상태 | 다음 상태 |\n|---|---|\n| 준비 | 실행 |", ["state"])) == {"state": "added"}
+
+
+@pytest.mark.parametrize("text", [
+    "- 장치 A: 10개\n- 장치 B: 15개\n- 장치 C: 18개",
+    "10월 20개, 11월 30개, 12월 40개",
+])
+def test_concrete_charts_share_the_auto_charts_verified_list(text):
+    kinds = ["chart", "line", "bar", "kpi"]
+    plan = make(text, kinds)
+    assert statuses(plan) == dict.fromkeys(kinds, "added")
+    assert [f["type"] for f in plan["figures"]] == ["line", "bar", "kpi"]
+    assert all(f["source"]["from"] == "list" for f in plan["figures"])
+    assert plan["figures"][0]["spec"]["series"] == plan["figures"][1]["spec"]["series"]
+
+
+def test_never_turn_a_mixed_unit_column_into_a_chart():
+    text = "| 항목 | 값 |\n|---|---|\n| 전류 | 15mA |\n| 지연 | 10ms |"
+    plan = make(text, ["chart", "bar", "line"])
+    assert not plan["figures"]
+    assert set(statuses(plan).values()) == {"missing"}

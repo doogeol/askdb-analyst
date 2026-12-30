@@ -292,6 +292,16 @@ def _unit_of(name: str, cells: list) -> str:
     return units.pop() if len(units) == 1 and units != {""} else (_header_unit(name) if not units - {""} else "")
 
 
+def _mixed_units(cells: list) -> bool:
+    units = set()
+    for v in cells:
+        if isinstance(v, str) and (match := _NUM.fullmatch(v.strip())):
+            unit = (match[1] or "") + (match[2] or "")
+            if unit:
+                units.add(unit)
+    return len(units) > 1
+
+
 def _plausible_time_numbers(nums: list) -> bool:
     for v in nums:
         if v is None:
@@ -353,6 +363,8 @@ def analyze(columns, rows) -> list[Col]:
             col.kind = "time"
         elif any(all(rx.match(str(v).strip()) for v in real) for rx in _ORDINALS.values()):
             col.kind = "ordinal"
+        elif numeric and _mixed_units(real):
+            col.kind = "mixed"
         elif numeric:
             col.kind = "number"
             col.unit = _unit_of(col.name, real)
@@ -442,6 +454,7 @@ class Ctx:
         self.ko = _hangul(text) if text.strip() else (_hangul(self.question) if self.question.strip() else True)
         self.t0 = _now()
         self.late = False
+        self.list_tables = []  # validated numeric lists, shared by explicitly chosen charts
 
     def over(self) -> bool:
         if _now() - self.t0 > BUDGET:
@@ -1799,6 +1812,7 @@ def _list_chart(ctx: Ctx, pairs, number: int):
     labels = tab.cols[0]
     if labels.kind not in ("time", "category", "ordinal"):
         return [], "건너뜀: 항목 이름이 반복됨"
+    ctx.list_tables.append(tab)
     found, why = shapes(ctx, tab, wide_ok=False)
     found = [f for f in found if f["kind"] == "chart"]
     return found, (None if found else why or "건너뜀: 그릴 수 있는 모양이 아님")
