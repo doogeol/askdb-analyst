@@ -311,6 +311,9 @@ def _consecutive(nums: list) -> bool:
 
 
 def _is_time_col(name: str, real: list, numeric: bool) -> bool:
+    # A duration in milliseconds is a measure even when every value is also a valid week number.
+    if numeric and _unit_of(name, real).lower() in {"ns", "μs", "µs", "us", "ms", "sec", "s", "초", "밀리초"}:
+        return False
     named = bool(TIME_NAME.search(name)) and not (is_time_value(name.strip()) or _SPARK.match(name.strip()))
     nums = [_number(v)[1] for v in real] if numeric else []
     if all(is_time_value(v) for v in real):
@@ -1810,7 +1813,8 @@ def _wave_fig(ctx: Ctx, head: list, rows: list, number: int):
     named = []
     if len(head) >= 2 and 2 <= len(rows) <= 8 and all(len(r) == len(head) and bits(r[1:]) for r in rows):
         named = [(r[0], "".join(r[1:])) for r in rows]
-    elif 2 <= len(head) - 1 <= 8 and 6 <= len(rows) <= 64 and all(len(r) == len(head) and bits(r[1:]) for r in rows):
+    elif (2 <= len(head) - 1 <= 8 and 6 <= len(rows) <= 64 and all(len(r) == len(head) for r in rows)
+          and all(bits([r[i] for r in rows]) for i in range(1, len(head)))):
         named = [(head[i], "".join(r[i] for r in rows)) for i in range(1, len(head))]
     if len(named) < 2 or any(not n or ":" in n or len(n) > 24 for n, _ in named):
         return None
@@ -2052,7 +2056,7 @@ class Source:
         self.skip: str | None = None
 
 
-def plan(text, result, chart, question, level, settings, target=None, want=None, forced=False) -> dict:
+def plan(text, result, chart, question, level, settings, target=None, want=None, forced=False, *, required=None) -> dict:
     """The plan of one answer (design A, contract). LookupError when `target` names nothing in the answer."""
     t0 = _now()
     text = text if isinstance(text, str) else ""
@@ -2062,7 +2066,13 @@ def plan(text, result, chart, question, level, settings, target=None, want=None,
         types = check_types(settings.get("visual_types"))
     except ValueError:
         types = default_types()
-    P = params(level, forced, target, settings, want)
+    required = visuals.required_of({"visual_required": required}) if target is None and not want else []
+    if required:
+        # A required figure is shown in the answer, outside the opt-in evidence panel.
+        if not _valid_result(result) or result_is_secret({"result": result}):
+            result = chart = None
+        types = default_types()
+    P = params(level, forced or bool(required), target, settings, want)
     text = _IMG.sub("", md.unmarked(text))
     ctx = Ctx(text[:MAX_TEXT], result, chart, question, P, types, forced, target, want)
     ctx.t0 = t0
@@ -2118,6 +2128,9 @@ def plan(text, result, chart, question, level, settings, target=None, want=None,
                 src.cands = [fig] if fig else []
                 src.skip = None if fig else "건너뜀: 다시 그릴 수 없음"
                 sources.append(src)
+    if required:
+        from . import visual_required
+        return visual_required.finish(ctx, sources, required, level, forced, notes)
     return _finish(ctx, sources, covered, model_chart, notes, t0, level, forced)
 
 
@@ -2376,6 +2389,12 @@ def _fit_size(plan_: dict) -> None:
     while len(json.dumps(plan_, ensure_ascii=False, default=str).encode("utf-8")) > MAX_PLAN_BYTES and plan_["figures"]:
         worst = min(range(len(plan_["figures"])), key=lambda k: (plan_["figures"][k]["score"], -k))
         gone = plan_["figures"].pop(worst)
+        if plan_.get("requests"):
+            from .visual_required import _kind
+            for item in plan_["requests"]:
+                if (item["type"] in (_kind(gone), gone["type"])
+                        and not any(item["type"] in (_kind(f), f["type"]) for f in plan_["figures"])):
+                    item.update(status="missing", reason="그림이 저장 용량을 초과했습니다. 자료 범위를 줄여 주세요.")
         plan_["decisions"].append({"what": gone["source"]["label"], "made": None, "why": "건너뜀: 저장 크기 제한"})
         plan_["decisions"] = plan_["decisions"][:MAX_DECISIONS]
 
@@ -2400,12 +2419,17 @@ def hook(project, hub, ask, found) -> dict:
     level = (getattr(ask, "entry", None) or {}).get("visuals")
     if level not in visuals.LEVELS:
         level = visuals.level_of(None, settings)
-    if level == "off":
+    required = visuals.required_of(getattr(ask, "entry", None))
+    if level == "off" and not required:
         return {}
     try:
         return {"visual_plan": plan(getattr(found, "text", "") or "", getattr(found, "result", None),
-                                    getattr(found, "chart", None), getattr(ask, "question", ""), level, settings)}
+                                    getattr(found, "chart", None), getattr(ask, "question", ""), level, settings,
+                                    required=required)}
     except Exception:
+        if required:
+            from . import visual_required
+            return {"visual_plan": visual_required.failed(required, level, "그림을 만들지 못했습니다. 시각화 만들기로 다시 시도하세요.")}
         return {}
 
 
@@ -2414,19 +2438,24 @@ def forced(entry: dict, settings: dict, target=None, want=None) -> tuple[dict, i
     replaces the stored plan; one target is merged in front. LookupError when the target is not in the answer."""
     old = entry.get("visual_plan") if isinstance(entry.get("visual_plan"), dict) else None
     level = entry.get("visuals") if entry.get("visuals") in visuals.LEVELS else visuals.level_of(None, settings)
+    required = visuals.required_of(entry)
     made = plan(entry.get("text") or "", entry.get("result"), entry.get("chart"), entry.get("question"), level, settings,
-                target=target, want=want, forced=True)
+                target=target, want=want, forced=True, required=required)
     if target is None:
         return made, len(made["figures"])
     base = old if old else {"v": VERSION, "level": level, "figures": [], "decisions": [], "ms": 0.0, "forced": True}
     have = [f for f in base.get("figures") or [] if isinstance(f, dict)]
     fresh = [f for f in made["figures"] if f["id"] not in {h.get("id") for h in have}]
-    figures = (made["figures"] + [h for h in have if h.get("id") not in {f["id"] for f in made["figures"]}])[:MAX_FIGURES]
+    if required and base.get("requests"):
+        # A one-table action can add a figure but must never evict an explicit selection.
+        figures = (have + fresh)[:max(len(required), MAX_FIGURES)]
+    else:
+        figures = (made["figures"] + [h for h in have if h.get("id") not in {f["id"] for f in made["figures"]}])[:MAX_FIGURES]
     merged = {**base, "v": VERSION, "figures": figures,
               "decisions": _dedupe_decisions(made["decisions"] + [d for d in base.get("decisions") or [] if isinstance(d, dict)])[:MAX_DECISIONS],
               "ms": made["ms"], "forced": True}
     _fit_size(merged)
-    return merged, len(fresh)
+    return merged, sum(f in merged["figures"] for f in fresh)
 
 
 # --- exports ---------------------------------------------------------------------------------------------------------

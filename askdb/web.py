@@ -2457,7 +2457,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         node_id = path_id(request)
         data = await body(request)
         keys = ("title", "parent", "pinned", "scope", "model", "effort", "answer_mode", "connection", "visuals",
-                "mode", "search")
+                "visual_required", "mode", "search")
         if data.get("connection") is not None and data["connection"] not in backends.BACKENDS:
             raise ApiError(400, "없는 연결입니다.", "bad_choice")
         if "model" in data or "effort" in data:
@@ -2719,6 +2719,8 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         # what they were); only a 가벼운 the person chose adds the short-answer note and the lower level.
         run_mode = "normal" if pick.asked == "auto" and pick.mode == "light" else pick.mode
         hooked = {**hooked, "answer_mode": run_mode}  # the hooks that look at the mode see what runs
+        if plain_mode:  # @ picks can enable lookup for one question. A first sync can disable it.
+            hooked.update(mode="plain", search=not plain)
         extra, fields, helper_notes = ask_extra(project, hub, hooked, data, plain)  # may refuse: before anything is written
         if without_data:
             fields["sync_note"] = {"first": True, "syncing": True, "synced_at": None}
@@ -2867,7 +2869,7 @@ def create_app(workspace: Path | location.Place, port: int, token: str, control=
         store, cid, node, made, _ = await summary_of(request, 0)
         new = store.create("chat", node.get("parent"), f"{node['title']} (이어서)"[:chats.MAX_TITLE],
                            mode=node.get("mode"))  # a 일반 대화 goes on as one
-        for name in ("scope", "model", "effort", "search"):
+        for name in ("scope", "model", "effort", "search", "visuals", "visual_required"):
             if node.get(name):
                 with contextlib.suppress(Exception):  # a scope or model that no longer exists is left out
                     store.update(new["id"], **{name: node[name]})

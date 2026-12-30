@@ -3511,7 +3511,8 @@ async def _ask_cli(project, question: str, history: list, choice: Choice, on_que
             if turn:
                 new, marks = keepsession.notes_unsent(notes, turn.sent_before)
                 if turn.resume:
-                    added = agent.with_notes(block, dataclasses.replace(extra, notes=new) if extra else None)
+                    # Clearing all optional notes can itself send a reset to the kept session.
+                    added = agent.with_notes(block, agent.Extra(notes=new))
                     added = "\n\n".join(part for part in (added, agent.picture_note(images)) if part)
                     send = (keepsession.RESUME_HEAD + (f"\n\n{added}" if added else "") + f"\n\n질문: {question}")
                 turn.mark(len(prompt) - len(send))

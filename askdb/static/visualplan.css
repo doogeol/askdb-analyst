@@ -3,6 +3,17 @@
 .vp-host{min-width:0}
 .vp-status{margin:0;font:var(--f-meta);color:var(--ink2)}
 .vp-status:not(:empty){margin:var(--sp-2) 0}
+/* An explicit request can have an outcome even when no figure was added. */
+.vp-requests{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-2);margin:var(--sp-4) 0;padding:var(--sp-3) var(--sp-4);background:var(--bg-subtle);border-radius:var(--r-2);font:var(--f-ui);color:var(--ink2);word-break:keep-all;overflow-wrap:anywhere}
+.vp-summary{font-weight:var(--w-med);color:var(--ink);font-variant-numeric:tabular-nums}
+.vp-outcome{display:flex;align-items:baseline;gap:var(--sp-1) var(--sp-2);flex-wrap:wrap}
+.vp-outcome-label{font:var(--f-meta);font-weight:var(--w-med);color:var(--accent-ink)}
+.vp-outcome span+span{flex:1 1 9em;min-width:0}
+.vp-missing{padding:var(--sp-2) var(--sp-3);border-radius:var(--r-1);background:var(--warn-soft);color:var(--ink)}
+.vp-missing strong{color:var(--warn);font-weight:var(--w-med)}
+.vp-missing ul{list-style:none;margin:0;padding:0}
+.vp-missing li{margin-top:var(--sp-1)}
+.vp-missing b{font-weight:var(--w-med)}
 .vp{display:flex;flex-direction:column;gap:var(--sp-5);margin:var(--sp-4) 0;min-width:0}
 .vp-fig{margin:0;min-width:0}
 .vp-fig>figcaption{margin:0 0 var(--sp-2);font:var(--f-ui);font-weight:var(--w-med);color:var(--ink)}
@@ -48,10 +59,12 @@
 @media (hover:none){.tablecard:not(:hover):not(:focus-within) .vp-quick{opacity:1}}
 @media (prefers-reduced-motion:no-preference){.vp-quick{transition:opacity var(--t-1) var(--ease)}}
 @media (max-width:480px){
+  .vp-requests,.vp-missing{padding-inline:var(--sp-2)}
   .vp-late .vp-bar{display:none}
   .vp-foot{flex-direction:column;align-items:flex-start}
   .vp-acts{margin-right:0}
-  .vp-kpi{grid-template-columns:1fr 1fr}
+  .vp-kpi{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .vp-tile:only-child{grid-column:1/-1}
 }
 @media (forced-colors:active){.vp-bar-fill,.vp-spark-last{fill:CanvasText}.vp-spark-line{stroke:CanvasText}.vp-bar-bg{fill:Canvas;stroke:CanvasText}}
 @media print{.vp-quick,.vp-acts,.vp-status{display:none!important}}

@@ -7,10 +7,11 @@
 // The pure helpers (cleanPlan, barPercents, sparkGeometry, the lines of text) touch no DOM: tests/test_visualplan_static.py
 // runs them in a bare JavaScript engine.
 import { h, btn, fill, num } from "./ui.js";
-import { toNumber, WORDS, levelOr } from "./visuals.js";
+import { toNumber, WORDS, levelOr, CHART_CHOICES, REQUIRED_LABELS, requiredTypes } from "./visuals.js";
 
 export const ID = /^vp-[0-9a-f]{8}$/;
 export const CAPS = { figures: 8, rows: 30, columns: 40, tiles: 6, series: 8, points: 500, decisions: 12, first: 4 };
+const REQUEST_TYPES = Object.keys(REQUIRED_LABELS);
 const CHART_TYPES = ["line", "area", "bar", "stacked", "scatter", "donut"];
 const TYPES = { chart: [...CHART_TYPES, "histogram"], kpi: ["kpi"], table: ["table", "matrix"],
   diagram: ["flow", "tree", "sequence", "er", "timeline", "state", "wave"] };
@@ -53,10 +54,10 @@ function cleanTable(table) {
   return { columns, rows, bars, spark: spark.length >= 4 ? spark : [] };
 }
 
-function cleanFigure(raw, n) {
-  if (!raw || typeof raw !== "object" || !ID.test(String(raw.id))) return null;
-  const types = TYPES[raw.kind];
-  if (!types || !types.includes(raw.type)) return null;
+function cleanFigure(raw, n, singleKpi) {
+  if (!raw || typeof raw !== "object" || typeof raw.id !== "string" || !ID.test(raw.id)) return null;
+  const types = typeof raw.kind === "string" && TYPES[raw.kind];
+  if (!Array.isArray(types) || !types.includes(raw.type)) return null;
   const fig = { id: raw.id, n, kind: raw.kind, type: raw.type, caption: str(raw.caption, 200),
     category: CATEGORIES.includes(raw.category) ? raw.category : (raw.kind === "table" ? "table" : raw.kind === "diagram" ? "diagram" : "chart"),
     source: { from: FROM.includes(raw.source?.from) ? raw.source.from : "text",
@@ -70,7 +71,7 @@ function cleanFigure(raw, n) {
   if (raw.kind === "kpi") {
     fig.tiles = list(raw.tiles, CAPS.tiles).map((t) => ({ label: str(t?.label, 80), value: str(t?.value, 80) }))
       .filter((t) => t.label || t.value);
-    return fig.tiles.length >= 2 ? fig : null;
+    return fig.tiles.length >= 2 || (singleKpi && fig.tiles[0]?.label && fig.tiles[0].value) ? fig : null;
   }
   if (raw.kind === "table") {
     fig.table = cleanTable(raw.table);
@@ -81,18 +82,56 @@ function cleanFigure(raw, n) {
   return fig.lang && fig.text.trim() ? fig : null;
 }
 
+// Explicit choices are a separate contract from automatic preferences and their eight-figure limit.
+const pickedTypes = (value) => requiredTypes(list(value, REQUEST_TYPES.length));
+const unreported = (type) => ({ type, status: "missing", reason: "생성 결과가 기록되지 않았습니다." });
+
+function cleanRequests(raw) {
+  const rows = [];
+  for (const item of list(raw, REQUEST_TYPES.length)) {
+    if (!REQUEST_TYPES.includes(item?.type) || !["added", "included", "missing"].includes(item.status)) continue;
+    if (!rows.some((r) => r.type === item.type)) {
+      rows.push({ type: item.type, status: item.status, reason: str(item.reason).trim() });
+    }
+  }
+  return rows;
+}
+
+// One concrete chart can fulfil both the explicit type and the automatic choice. A histogram
+// uses a bar renderer and a mind map uses a tree, so compare the figure type rather than its renderer.
+function fulfils(fig, type) {
+  if (fig.kind === "chart" || fig.kind === "kpi") return type === "chart" || type === fig.type;
+  if (fig.kind === "diagram") return type === (fig.lang === "mindmap" ? "mindmap" : fig.type);
+  return type === fig.kind;
+}
+
 // The plan as the page draws it, or null for anything that is not a version 1 plan. `n` of a figure is its place in
 // the stored list (the number the server's figure(entry, n) and the dashboard pin use), also when others are skipped.
-export function cleanPlan(plan) {
+export function cleanPlan(plan, required) {
   if (!plan || typeof plan !== "object" || plan.v !== 1) return null;
+  const requests = cleanRequests(plan.requests);
+  const chosen = pickedTypes(required);
+  const limit = (requests.length || chosen.length) ? REQUEST_TYPES.length : CAPS.figures;
   const figures = [];
-  list(plan.figures, CAPS.figures).forEach((raw, n) => {
-    const fig = cleanFigure(raw, n);
+  const singleKpi = chosen.includes("kpi") || requests.some((r) => r.type === "kpi");
+  list(plan.figures, limit).forEach((raw, n) => {
+    const fig = cleanFigure(raw, n, singleKpi);
     if (fig && !figures.some((f) => f.id === fig.id)) figures.push(fig);
   });
+  // Keep a picked type visible even if an older or partial reply omitted its outcome.
+  for (const type of chosen) {
+    if (!requests.some((r) => r.type === type)) requests.push(unreported(type));
+  }
+  for (const row of requests) {
+    if (row.status !== "missing") continue;
+    if (row.type === "chart" && requests.some((r) => CHART_CHOICES.includes(r.type) && r.status === "included")) {
+      row.status = "included";
+    } else if (figures.some((fig) => fulfils(fig, row.type))) row.status = "added";
+    if (row.status !== "missing") row.reason = "";
+  }
   const decisions = list(plan.decisions, CAPS.decisions).filter((d) => d && typeof d === "object")
     .map((d) => ({ what: str(d.what, 60), made: typeof d.made === "string" && d.made ? d.made.slice(0, 40) : null, why: str(d.why, 200) }));
-  return { level: levelOr(plan.level, "auto"), forced: plan.forced === true, ms: fin(plan.ms) ?? 0, figures, decisions };
+  return { level: levelOr(plan.level, "auto"), forced: plan.forced === true, ms: fin(plan.ms) ?? 0, figures, decisions, requests };
 }
 
 // --- words ------------------------------------------------------------------------------------------------------
@@ -106,10 +145,18 @@ export function footText(fig, plan) {
 // 근거: "SQL 결과 → 선 그래프 · 12행, 시간+값 → 선 그래프" / "답의 글 → 만들지 않음 · 건너뜀: 순서 2단계뿐".
 export const decisionLine = (d) => `${d.what} → ${d.made || "만들지 않음"} · ${d.why}`;
 
+function requestSummary(rows) {
+  const count = rows.filter((r) => r.status !== "missing").length;
+  if (count === rows.length) return `필수 시각화 ${count}종 반영`;
+  if (!count) return `필수 시각화 ${rows.length}종 미반영`;
+  return `필수 시각화 ${rows.length}종 중 ${count}종 반영`;
+}
+
 // "시각화 모드: 자동 · 그림 3개 · 4.2ms" (+ " · 직접 만듦").
 export function summaryLine(plan) {
   const ms = Number.isFinite(plan.ms) ? `${Math.round(plan.ms * 10) / 10}ms` : "";
-  return ["시각화 모드: " + (WORDS[plan.level] || WORDS.auto), `그림 ${plan.figures.length}개`, ms, plan.forced && "직접 만듦"]
+  const figures = plan.requests?.length ? requestSummary(plan.requests) : `그림 ${plan.figures.length}개`;
+  return ["시각화 모드: " + (WORDS[plan.level] || WORDS.auto), figures, ms, plan.forced && "직접 만듦"]
     .filter(Boolean).join(" · ");
 }
 
@@ -123,6 +170,7 @@ const FAILED = "그림을 만들지 못했습니다. 다시 시도해 주세요.
 export function resultText(data, want) {
   const plan = cleanPlan(data?.visual_plan);
   if (!plan) return FAILED;
+  if (!want && plan.requests.length) return requestSummary(plan.requests);
   if (!want) return plan.figures.length ? `그림 ${plan.figures.length}개를 만들었습니다.` : NONE;
   if (Number.isInteger(data.added) && data.added > 0) return "그림 1개를 추가했습니다.";
   const word = (WANTS.find((w) => w[0] === want) || ["", "", "그림을"])[2];
@@ -254,8 +302,47 @@ function figureNode(fig, plan, entry, ctx) {
   return ctx.pin ? ctx.pin(node, fig.n) : node;
 }
 
+// Show the summary next to the answer, above long figures and outside the hideable figure section.
+function requestNode(rows) {
+  if (!rows.length) return null;
+  const group = (status, label) => {
+    const names = rows.filter((r) => r.status === status).map((r) => REQUIRED_LABELS[r.type]);
+    return names.length > 0 && h("div", { class: "vp-outcome" },
+      h("span", { class: "vp-outcome-label" }, label), h("span", null, names.join(" · ")));
+  };
+  const missing = new Map();
+  for (const row of rows) {
+    if (row.status !== "missing") continue;
+    const reason = row.reason || "관련 자료를 더해 다시 질문해 주세요.";
+    if (!missing.has(reason)) missing.set(reason, []);
+    missing.get(reason).push(REQUIRED_LABELS[row.type]);
+  }
+  return h("section", { class: "vp-requests", "aria-label": "필수 시각화 결과" },
+    h("strong", { class: "vp-summary" }, requestSummary(rows)),
+    group("included", "본문 포함"), group("added", "자동 생성"),
+    missing.size > 0 && h("div", { class: "vp-missing" },
+      h("strong", null, "표시하지 못한 항목"),
+      h("ul", null, [...missing].map(([reason, names]) => h("li", null,
+        h("b", null, names.join(" · ")), " · ", reason)))));
+}
+
 function planNode(entry, plan, ctx) {
   const shown = plan.figures.filter((f) => !hidden.has(`${entry.id}/${f.id}`));
+  if (plan.requests.length) {
+    const drawn = [];
+    const figures = shown.map((f) => {
+      const node = figureNode(f, plan, entry, ctx);
+      if (node) drawn.push(f);
+      return node;
+    }).filter(Boolean);
+    const rows = plan.requests.map((r) => {
+      if (r.status !== "added" || drawn.some((f) => fulfils(f, r.type))) return r;
+      if (plan.figures.some((f) => fulfils(f, r.type) && !shown.includes(f))) return r; // hidden by the reader
+      return { ...r, status: "missing", reason: "그림을 표시하지 못했습니다. 시각화 만들기를 다시 시도해 주세요." };
+    });
+    return [requestNode(rows), figures.length > 0 &&
+      h("section", { class: "vp", "aria-label": `필수 시각화 그림 ${figures.length}개` }, figures)];
+  }
   if (!shown.length) return null;
   const first = shown.slice(0, CAPS.first).map((f) => figureNode(f, plan, entry, ctx)).filter(Boolean);
   const rest = shown.slice(CAPS.first);
@@ -275,9 +362,10 @@ export function figuresNode(entry, ctx) {
   const body = h("div", { class: "vp-body" });
   const host = h("div", { class: "vp-host" }, status, body);
   const refresh = () => {
-    if (!entry.visual_plan) { fill(body, ctx.legacy ? ctx.legacy() : null); return; }
-    const plan = cleanPlan(entry.visual_plan);
-    fill(body, plan ? planNode(entry, plan, ctx) : null);
+    const plan = cleanPlan(entry.visual_plan, entry.visual_required);
+    if (plan) { fill(body, planNode(entry, plan, ctx)); return; }
+    const choices = entry.error ? [] : pickedTypes(entry.visual_required);
+    fill(body, requestNode(choices.map(unreported)), !entry.visual_plan && ctx.legacy ? ctx.legacy() : null);
   };
   hosts.set(entry.id, { refresh, status });
   refresh();
@@ -336,7 +424,7 @@ export const hasPlan = (entry) => !!entry.visual_plan && !!cleanPlan(entry.visua
 
 // "왜 이 그림이 만들어졌나": one line per decision and the mode line. null without a plan.
 export function basisLines(entry) {
-  const plan = cleanPlan(entry.visual_plan);
+  const plan = cleanPlan(entry.visual_plan, entry.visual_required);
   if (!plan) return null;
   const id = `basis-v-${entry.id}`;
   return h("section", { class: "basis-sec vp-basis", "aria-labelledby": id },

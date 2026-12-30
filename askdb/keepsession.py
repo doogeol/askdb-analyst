@@ -20,7 +20,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import account, longctx
+from . import account, longctx, visuals
 
 # --- the setting (§9) -----------------------------------------------------------------------------
 
@@ -522,7 +522,9 @@ def record_turn(project, key: Unit, *, cli: str, session: str, facts: Facts, his
             _delete_files(old)
             old = {"dir": old.get("dir")}
         old = old or {}
-        hashes = [h for h in dict.fromkeys([*old.get("sent", []), *sent])][-MAX_SENT:]
+        # This marker describes just the preceding turn. Drop it unless that turn sets it again.
+        previous = [h for h in old.get("sent", []) if h != _REQUIRED_MARK]
+        hashes = list(dict.fromkeys([*previous, *sent]))[-MAX_SENT:]
         entry = {
             "kind": key.kind, "unit_id": key.unit_id, "cli": cli, "session": session,
             "fingerprint": facts.fingerprint(), "parts": facts.parts(),
@@ -558,6 +560,7 @@ def mark_dirty(project, key, reason: str, *, cli: str | None = None, session: st
 
 # --- what a resumed turn sends (§5) --------------------------------------------------------------------
 
+_REQUIRED_MARK = _hash(visuals.REQUIRED_HEAD)
 RESUME_HEAD = "같은 대화의 다음 질문입니다.\n처음에 받은 규칙과 답 제출 방식을 그대로 따르세요."
 BIG = 2000
 FENCED = re.compile(r"(<<<([0-9a-f]{12})\n)(.*?)(\n\2>>>)", re.S)  # wiki_ai's sections; the mark is random
@@ -567,9 +570,22 @@ HEADING = re.compile(r"(?m)^(?=#{1,6} |\[[^\]\n]{1,30}\])")
 def notes_unsent(notes: list, sent) -> tuple[list, list[str]]:
     """(the notes not yet in the session, their hashes)."""
     known = set(sent)
-    out = [(note, _hash(note)) for note in notes]
-    out = [(note, mark) for note, mark in out if mark not in known]
-    return [note for note, _ in out], [mark for _, mark in out]
+    # The selected formats belong to one turn. A resumed CLI also receives the current selection
+    # if it is identical to an earlier one, and an explicit reset once the user clears it.
+    required = any(n.startswith(visuals.REQUIRED_HEAD) for n in notes)
+    out, marks = [], []
+    if _REQUIRED_MARK in known and not required:
+        out.append("이전 질문의 필수 시각화 선택은 해제되었습니다. 이 질문에는 이전 선택을 적용하지 마세요.")
+    for note in notes:
+        if note.startswith(visuals.REQUIRED_HEAD):
+            out.append(note)
+            marks.append(_REQUIRED_MARK)
+            continue
+        mark = _hash(note)
+        if mark not in known or (_REQUIRED_MARK in known and note.startswith("[시각화:")):
+            out.append(note)
+            marks.append(mark)
+    return out, marks
 
 
 def dedupe(prompt: str, sent) -> tuple[str, list[str]]:

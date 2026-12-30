@@ -334,6 +334,54 @@ def test_the_limits_and_words_of_the_page(tmp_path):
 
 
 @needs_js
+def test_required_visual_choices_keep_the_level_unless_it_would_turn_them_off(tmp_path):
+    labels, clean, active, enabled, clear, less, off, follow, saved_off = js(tmp_path, """
+        out(V.REQUIRED_LABELS);
+        out([null, {}, "table", ["flow", "table", "flow", "unknown", "__proto__"]].map(V.requiredTypes));
+        out(V.requiredPatch(Object.keys(V.REQUIRED_LABELS), "less"));
+        out(V.requiredPatch(["sequence", "state"], "off"));
+        out(V.requiredPatch([], "off"));
+        out(V.levelPatch("less", "off"));
+        out(V.levelPatch("off", "always"));
+        out(V.levelPatch(null, "auto"));
+        out(V.levelPatch(null, "off"));
+    """)
+    keys = ["chart", "table", "flow", "tree", "sequence", "state", "er", "mindmap", "timeline", "wave",
+            "bar", "line", "area", "stacked", "scatter", "donut", "histogram", "kpi"]
+    assert tuple(keys) == visuals.REQUIRED_TYPES
+    assert list(labels) == keys and len(set(labels.values())) == len(keys)
+    assert clean == [[], [], [], ["table", "flow"]]
+    assert active == {"visual_required": keys}
+    assert enabled == {"visual_required": ["sequence", "state"], "visuals": "auto"}
+    assert clear == {"visual_required": []}
+    assert less == {"visuals": "less"}
+    assert off == {"visuals": "off", "visual_required": []}
+    assert follow == {"visuals": None}
+    assert saved_off == {"visuals": None, "visual_required": []}
+
+
+@needs_js
+def test_only_server_confirmed_sql_visuals_leave_the_evidence_panel(tmp_path):
+    [shown] = js(tmp_path, """
+        const table = {type:"table", status:"included", source:"sql"};
+        const chart = {...table, type:"chart"};
+        const missing = {...table, status:"missing"};
+        const plans = [null, {}, {v:1, requests:"sql"}, {v:1, requests:[null, missing, {...chart, source:"md_table"}]},
+                       {v:2, requests:[table]}, {v:1, requests:[missing, table]},
+                       {v:1, requests:[table]}, {v:1, requests:[chart]}, {v:1, requests:[chart, table]}];
+        out(plans.map(p => ["table", "chart"].map(type => V.inlineSQL(p, type))));
+    """)
+    assert shown == [[False, False]] * 6 + [[True, False], [False, True], [True, True]]
+    [concrete] = js(tmp_path, """
+        out(V.CHART_CHOICES.map(type => {
+          const requests = [{type:"chart", status:"missing"}, {type, status:"included", source:"sql"}];
+          return ["chart", "table"].map(kind => V.inlineSQL({v:1, requests}, kind));
+        }));
+    """)
+    assert concrete == [[True, False]] * 8
+
+
+@needs_js
 def test_a_drawing_that_cannot_be_drawn_is_read_as_lines(tmp_path):
     source = "sequenceDiagram\n  participant H as 호스트\n  autonumber\n  H->>+D: 명령\n  D-->>-H: 응답\n  loop 매번\n  end"
     [lines, ask] = js(tmp_path, "out(V.asText(s)); out(V.redrawQuestion('3번째 줄: 짝이 없는 end 입니다.'));", s=source)
@@ -349,7 +397,16 @@ def test_the_page_has_the_setting_the_chip_the_chart_and_the_note():
     ask, settings = read["ask.js"], read["settings.js"]
     assert 'import * as visuals from "./visuals.js";' in ask
     assert "modelBar.row.prepend(clip, photo, extButton.node, kindButton, scopeButton, pickButton, modeButton, visualButton);" in ask
-    assert '"PATCH", { visuals: value }' in ask and '"PATCH", { visuals: level }' in ask
+    assert 'visuals.levelPatch(value, saved)' in ask and 'visuals.requiredPatch(selected(), level())' in ask
+    assert 'patch.visuals = tab.visuals' in ask and 'patch.visual_required = tab.visual_required' in ask
+    assert 'app.api(`${app.base(project)}/chats/${cid}`, "PATCH", patch)' in ask
+    assert 'await saveVisuals(project, cid, tab)' in ask
+    assert ask.index("await saveTabChoice(project, cid, tab)") < ask.index('/ask`, "POST", body')
+    assert 'name: "visual_required"' in ask and 'type: "checkbox"' in ask
+    for key in ("visuals-required", "visuals-all", "visuals-clear", "visuals-apply"):
+        assert f'"{key}"' in ask
+    assert 'visualButton.hidden = !paintVisuals();' in ask
+    assert 'visuals.inlineSQL(entry.visual_plan, "table")' in ask and 'visuals.inlineSQL(entry.visual_plan, "chart")' in ask
     assert "다이어그램을 그리지 못했습니다 (형식 오류)" in ask and '"다시 그리기"' in ask
     assert "vplan.figuresNode(entry, vctx)" in ask and "autoChartNode(entry, result)" in ask and "visuals.AUTO_FOLD_ROWS" in ask
     assert '["talk", "시각화",' in settings and '"시각화 모드"' in settings and "visuals: draft.visuals" in settings

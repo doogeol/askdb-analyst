@@ -21,6 +21,76 @@ LEVELS = ("off", "less", "auto", "always")
 WORDS = {"off": "끄기", "less": "적게", "auto": "자동", "always": "많이"}
 DEFAULT = "always"
 
+
+# A chat can request several formats even when automatic figures are off.
+_CHART_FORMATS = {
+    "bar": "막대 그래프에는 비교할 항목과 같은 단위의 값을 제시한다.",
+    "line": "선 그래프에는 관측 시점과 값을 시간순으로 제시한다.",
+    "area": "영역 그래프에는 시간에 따른 양의 변화를 시간순으로 제시한다.",
+    "stacked": "누적 막대에는 항목별로 합칠 수 있는 구성 요소를 같은 단위의 별도 숫자 열로 제시한다.",
+    "scatter": "산점도에는 같은 관측 대상에서 얻은 수치 두 개를 한 행에 나란히 제시한다.",
+    "donut": "도넛에는 한 전체를 이루는 항목별 비중이나 음수가 아닌 부분값을 제시한다. 합계 행은 뺀다.",
+    "histogram": "히스토그램에는 개별 관측값을 한 열에 한 행씩 제시한다. 임의로 구간을 만들거나 평균으로 대체하지 않는다.",
+    "kpi": "핵심 수치는 지표 이름과 단위를 열 머리글에 적고 확인된 값을 한 행으로 제시한다.",
+}
+REQUIRED_TYPES = ("chart", "table", "flow", "tree", "sequence", "state", "er", "mindmap", "timeline", "wave",
+                  *_CHART_FORMATS)
+REQUIRED_HEAD = "[시각화: 필수]"
+
+
+def check_required(value) -> list[str]:
+    """Validate the whole PATCH before changing the chat. Empty or null clears the selection."""
+    if value is None:
+        return []
+    if not (isinstance(value, list) and len(value) <= len(REQUIRED_TYPES)
+            and all(isinstance(item, str) and item in REQUIRED_TYPES for item in value)):
+        raise ValueError(f"필수 시각화는 지원하는 종류를 {len(REQUIRED_TYPES)}개까지 목록으로 지정하세요.")
+    return list(dict.fromkeys(value))
+
+
+def required_of(node: dict | None) -> list[str]:
+    """Read an old or imported chat/entry without trusting its contents as prompt text."""
+    kinds = node.get("visual_required") if isinstance(node, dict) else None
+    if not isinstance(kinds, list):
+        return []
+    return list(dict.fromkeys(item for item in kinds if isinstance(item, str) and item in REQUIRED_TYPES))
+
+
+# Each fenced example must parse in diagram_svg, including the mind map and the waveform.
+_REQUIRED_FORMATS = {
+    **_CHART_FORMATS,
+    "table": "표는 열 이름과 구분선이 있는 Markdown 표로 작성한다.\n| 항목 | 설명 |\n|---|---|\n| 대상 | 내용 |",
+    "flow": "흐름도는 처리 순서를 연결한다.\n```mermaid\nflowchart TD\n  A[접수] --> B[확인]\n  B --> C[완료]\n```",
+    "tree": "구조도는 상위 항목에서 하위 항목으로 분기한다.\n```diagram\na: 시스템\nb: 장치\nc: 앱\na -> b\na -> c\n```",
+    "sequence": "시퀀스는 참여자와 메시지 순서를 표시한다.\n```mermaid\nsequenceDiagram\n  A->>B: 요청\n  B-->>A: 응답\n```",
+    "state": "상태도(FSM)는 상태와 전이 조건을 표시한다.\n```mermaid\nstateDiagram-v2\n  [*] --> 대기\n  대기 --> 실행: 시작\n```",
+    "er": '관계도(ER)는 개체와 확인된 관계를 표시한다.\n```mermaid\nerDiagram\n  USER ||--o{ ORDERS : "주문"\n```',
+    "mindmap": "마인드맵은 중심 주제 하나에 하위 가지를 두 칸씩 들여쓴다.\n```mindmap\n제목: 연동\n- 연동\n  - 장치\n  - 앱\n```",
+    "timeline": "타임라인은 시점별 사건을 나열한다.\n```mermaid\ntimeline\n  2024-01 : 시작\n  2024-03 : 출시\n```",
+    "wave": "신호 파형은 시간축에 맞춰 신호 길이를 통일한다.\n```wave\nclk: 01010101\ndata: 00110011\n```",
+}
+
+
+def required_note(kinds: list[str], mode: str) -> str:
+    """Only the selected formats. The ordinary short-answer hint can otherwise limit them to one."""
+    chart = "차트는 항목 열과 숫자 열이 있는 Markdown 표로 제시한다. 앱이 수치를 그린다."
+    if mode != "plain":
+        chart = ("조회한 수치는 report.sql 결과의 열로 report.chart를 지정한다. "
+                 '예시 "chart":{"type":"bar","x":"항목","y":["값"]}. 조회 결과가 없는 경우 ' + chart)
+    lines = [f"{REQUIRED_HEAD} 이번 질문에만 아래 {len(kinds)}종을 각각 반드시 포함한다. "
+             "빠른 답이나 자동 시각화의 개수 제한보다 이 선택을 우선한다. 짧은 결론 뒤에 유형별로 한 줄 설명과 실제 표 또는 그림을 넣는다.",
+             "예시는 문법 참고용이다. 예시 값을 복사하거나 근거 없는 수치·관계·날짜·신호를 지어내지 않는다. "
+             "근거가 부족한 유형은 그 이름과 부족한 자료를 명시하고, 가능한 나머지는 모두 그린다."]
+    if any(kind in _CHART_FORMATS for kind in kinds):
+        source = "Markdown 표" if mode == "plain" else "report.sql 결과 표 또는 Markdown 표"
+        lines.append(f"선택한 차트별로 그릴 데이터를 {source}에 담는다. 열 머리글에 단위를 쓰고 값은 숫자로 쓴다. "
+                     "같은 원자료는 수치 표 하나로 여러 차트에 재사용할 수 있다. 앱에서 이 표로 차트를 그린다.")
+        chart = "자동 차트는 함께 선택한 세부 차트로 충족한다. 같은 차트를 중복해서 그리지 않는다."
+    for i, kind in enumerate(kinds, 1):
+        lines.append(f"{i}) " + (chart if kind == "chart" else _REQUIRED_FORMATS[kind]))
+    return "\n\n".join(lines)
+
+
 # --- the notes (Korean, as CHART_RULE and diagram.RULE are) ----------------------------------------------
 
 # 항상, a 자료 질문: short, with one example of each grammar, for weaker models too.
@@ -114,7 +184,11 @@ def extra_hook(project, hub, node, data) -> tuple[list[str], None, dict]:
 
     settings = backends.load_settings()[0]
     level = level_of(node, settings)
-    note = note_for(level, mode_of(node, settings))
+    mode = mode_of(node, settings)
+    required = required_of(node)
+    if required:
+        return [required_note(required, mode)], None, {"visuals": level, "visual_required": required}
+    note = note_for(level, mode)
     return ([note] if note else []), None, {"visuals": level}
 
 

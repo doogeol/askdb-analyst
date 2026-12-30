@@ -98,6 +98,7 @@ const WORDS = { uploading: "올리는 중", reading: "읽는 중", ready: "준�
 // Shared by every question view on purpose: `working` (the tab bar of one group stops a chat through it),
 // `estimates` (a cache) and the counter that makes ids and item keys.
 const working = new Set();  // conversations whose send or stop request is on its way
+const visualWrites = new WeakMap();  // a question waits only for its own tab's pending visualization change
 const estimates = new Map();  // model name -> last seen estimate, for a conversation not yet made
 let serial = 0;
 const made = [];  // every question view made by create()
@@ -177,7 +178,7 @@ function init() {
   icon("chev-down", "chev"));
   // The 시각화 chip: this conversation's own level of 시각화 기본 포함, or the saved one (visuals.js).
   visualButton = h("button", { type: "button", class: "btn quiet small cbtn vis-pick", "data-key": "visuals",
-    "aria-haspopup": "menu", onclick: (e) => visualMenu(e.currentTarget) },
+    "aria-haspopup": "menu", onclick: (e) => { if (e.currentTarget.getAttribute("aria-disabled") !== "true") visualMenu(e.currentTarget); } },
   icon("diagram"), h("span", { class: "cb-text" }, h("span", { class: "cb-lbl" }, "시각화: "), h("span", { class: "cb-val" })),
   icon("chev-down", "chev"));
   // The mode of the conversation (자료 질문 / 일반 대화): a chip of the control row that opens a two-row menu.
@@ -707,40 +708,146 @@ function ownVisuals(cid) {
   return isReal(cid) ? visuals.levelOr(node()?.visuals, null) : null;
 }
 
+function requiredVisuals(cid) {
+  return visuals.requiredTypes(peek(cid)?.visual_required ?? (isReal(cid) ? node()?.visual_required : null));
+}
+
 function paintVisuals() {
   const { cid, deleted } = app.state;
   if (!cid || deleted) return false;
   const own = ownVisuals(cid);
   const level = own ?? savedVisuals();
+  const required = requiredVisuals(cid);
+  const text = required.length ? `필수 ${required.length}개` : visuals.WORDS[level];
   const span = visualButton.querySelector(".cb-val");
-  if (span.textContent !== visuals.WORDS[level]) span.textContent = visuals.WORDS[level];
-  visualButton.classList.toggle("narrowed", own !== null);
-  const label = `시각화: ${visuals.WORDS[level]}${own === null ? " (설정 따름)" : " (이 대화만)"}`;
+  if (span.textContent !== text) span.textContent = text;
+  visualButton.classList.toggle("narrowed", own !== null || required.length > 0);
+  const label = required.length
+    ? `이 대화의 필수 시각화 ${required.length}개 · ${required.map((key) => visuals.REQUIRED_LABELS[key]).join(", ")}`
+    : `시각화: ${text}${own === null ? " (설정 따름)" : " (이 대화만)"}`;
+  const saving = visualWrites.has(peek(cid));
+  if (saving) visualButton.setAttribute("aria-disabled", "true");
+  else visualButton.removeAttribute("aria-disabled");
   visualButton.setAttribute("aria-label", `${label}, 시각화 선택`);
-  visualButton.setAttribute("data-tip", label);
+  visualButton.setAttribute("data-tip", saving ? "시각화 설정을 저장하고 있습니다" : label);
   return true;
 }
 
 const VISUAL_SUB = { auto: "내용에 맞는 그림을 앱이 고릅니다", always: "가능한 그림을 넉넉히", less: "가장 중요한 그림 하나", off: "그림을 만들지 않습니다" };
 function visualMenu(button) {
-  const { cid } = app.state;
+  const { cid, id: project } = app.state;
   const own = ownVisuals(cid);
-  const item = (value, label, sub) => ({ label, sub, radio: true, checked: own === value, key: `visuals-${value ?? "saved"}`,
-    onSelect: () => chooseVisuals(cid, value).catch(app.fail) });
-  openMenu(button, [item(null, `설정 따름 (${visuals.WORDS[savedVisuals()]})`, "설정 › 대화의 값"), "sep",
+  const required = requiredVisuals(cid);
+  const saved = savedVisuals();
+  const item = (value, label, sub) => ({ label, radio: true, checked: own === value, key: `visuals-${value ?? "saved"}`,
+    sub: required.length && (value ?? saved) === "off" ? "필수 선택도 모두 해제합니다" : sub,
+    onSelect: () => chooseVisuals(project, cid, visuals.levelPatch(value, saved)).catch(app.fail) });
+  openMenu(button, [
+    { key: "visuals-required", icon: "diagram", label: "필수 시각화 선택", sub: required.length
+      ? `${required.length}개 선택 · 수정 또는 해제` : "표, 흐름도 등 여러 종류를 지정합니다",
+      onSelect: () => requiredDialog(project, cid) }, "sep",
+    item(null, `설정 따름 (${visuals.WORDS[saved]})`, "설정 › 대화의 값"), "sep",
     ...["auto", "always", "less", "off"].map((value) => item(value, visuals.WORDS[value], VISUAL_SUB[value]))]);
 }
 
-// Remembered by the conversation (PATCH visuals); one not yet made keeps it in its tab until the question goes.
-async function chooseVisuals(cid, value) {
-  if (cid !== app.state.cid) return;
-  if (!isReal(cid)) {
-    app.tabs.cache(cid).visuals = value;
-  } else {
-    await app.mutateChats(() => app.api(url(cid), "PATCH", { visuals: value }));
-    const tab = peek(cid);
-    if (tab) delete tab.visuals;
+const VISUAL_HINTS = {
+  chart: "자료에 맞는 차트", table: "항목별 상세 값", flow: "절차와 분기", tree: "구성 요소와 계층",
+  sequence: "요청과 응답 순서", state: "FSM · 상태 전이", er: "ER · 데이터 연결",
+  mindmap: "주제와 연관 개념", timeline: "시간순 사건", wave: "시간에 따른 신호",
+  bar: "항목별 값 비교", line: "시간에 따른 변화", area: "변화와 규모", stacked: "항목별 합계와 구성",
+  scatter: "두 수치의 관계", donut: "전체에서 차지하는 비율", histogram: "구간별 빈도", kpi: "주요 지표 요약",
+};
+
+// The dialog owns a draft. Escape, cancel, or moving to another conversation never changes the selection.
+function requiredDialog(project, cid) {
+  const here = () => app.state.id === project && app.state.cid === cid && !app.state.deleted;
+  if (!here()) return;
+  const checked = requiredVisuals(cid);
+  const level = () => ownVisuals(cid) ?? savedVisuals();
+  const count = h("span", { role: "status" });
+  const hint = h("p", { class: "help" });
+  const option = (value) => {
+    const name = visuals.REQUIRED_LABELS[value];
+    const desc = `vis-hint-${value}`;
+    const box = h("input", { type: "checkbox", name: "visual_required", value, checked: checked.includes(value),
+      autofocus: value === "chart", "aria-label": name, "aria-describedby": desc, onchange: update });
+    return h("label", null, box, h("span", null, name, h("small", { id: desc }, VISUAL_HINTS[value])));
+  };
+  const group = (title, values) => h("section", { role: "group", "aria-label": title },
+    h("h3", null, title), h("div", { class: "vis-grid" }, values.map(option)));
+  const options = h("fieldset", { class: "vis-options", "aria-label": "필수 시각화 종류" },
+    group("차트와 표", ["chart", "table"]),
+    group("다이어그램과 시간 흐름", ["flow", "tree", "sequence", "state", "er", "mindmap", "timeline", "wave"]),
+    group("차트 종류 직접 선택", visuals.CHART_CHOICES));
+  const inputs = [...options.querySelectorAll("input")];
+  const selected = () => inputs.filter((box) => box.checked).map((box) => box.value);
+  const toggleAll = (on) => {
+    inputs.forEach((box) => { box.checked = on; });
+    update();
+    inputs[0].focus();
+  };
+  const all = btn("전체 선택", () => toggleAll(true), { kind: "small quiet", attrs: { "data-key": "visuals-all" } });
+  const clear = btn("전체 해제", () => toggleAll(false), { kind: "small quiet", attrs: { "data-key": "visuals-clear" } });
+  const apply = h("button", { type: "submit", class: "btn primary", "data-key": "visuals-apply" }, "적용");
+  const cancel = btn("취소", () => dialog.close());
+  function update() {
+    const n = selected().length;
+    count.textContent = `${n}개 선택`;
+    all.disabled = n === inputs.length;
+    clear.disabled = !n;
+    hint.textContent = n && level() === "off" ? "적용하면 시각화가 자동으로 켜집니다. 자료가 부족하면 그 이유를 안내합니다."
+      : "자료가 부족해 만들 수 없는 항목은 그 이유를 안내합니다.";
   }
+  update();
+  const dialog = openDialog({
+    title: "필수 시각화 선택", cls: "vis-required", wide: true, guard: () => !apply.disabled,
+    body: [h("p", null, "이 대화의 다음 답변부터 자동 개수 제한보다 선택한 종류를 우선합니다. 같은 차트는 한 번만 그립니다."),
+      h("div", { class: "vis-count" }, count, all, clear), options, hint],
+    footer: [cancel, apply],
+    onSubmit: () => busy(apply, async () => {
+      if (!here()) { dialog.close(); return; }
+      const change = visuals.requiredPatch(selected(), level());
+      options.disabled = cancel.disabled = all.disabled = clear.disabled = true;
+      try {
+        await chooseVisuals(project, cid, change);
+        dialog.close();
+      } catch (error) {
+        options.disabled = cancel.disabled = false;
+        update();
+        dialog.setError(error);
+      }
+    }),
+  });
+}
+
+// A new tab keeps both fields until its first send. Keep any unsaved draft if that PATCH fails.
+async function saveVisuals(project, cid, tab, change = {}) {
+  if (visualWrites.has(tab)) await visualWrites.get(tab);
+  const patch = {};
+  if ("visuals" in tab) patch.visuals = tab.visuals;
+  if ("visual_required" in tab) patch.visual_required = tab.visual_required;
+  const draft = { ...patch };
+  Object.assign(patch, change);
+  if (!Object.keys(patch).length) return;
+  const pending = app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", patch));
+  visualWrites.set(tab, pending);
+  paintVisuals();
+  try {
+    await pending;
+    for (const key of Object.keys(draft)) {
+      if (tab[key] === draft[key]) delete tab[key];
+    }
+  } finally {
+    visualWrites.delete(tab);
+    if (app.state.view === "ask") paintVisuals();
+  }
+}
+
+async function chooseVisuals(project, cid, change) {
+  if (project !== app.state.id || cid !== app.state.cid || app.state.deleted) return;
+  const tab = app.tabs.cache(cid);
+  if (isReal(cid)) await saveVisuals(project, cid, tab, change);
+  else Object.assign(tab, change);
   if (app.state.view === "ask") paint();
 }
 
@@ -781,6 +888,7 @@ function composerAi() {
 
 // Both ordinary questions and investigations persist a new tab's selection before sending.
 async function saveTabChoice(project, cid, tab) {
+  if (visualWrites.has(tab) || "visuals" in tab || "visual_required" in tab) await saveVisuals(project, cid, tab);
   if (tab.noteScope) {  // 위키 범위, chosen before the conversation existed
     const wiki = tab.noteScope;
     await notescope.save(app, cid, wiki, project);
@@ -2205,16 +2313,20 @@ function entryNode(cid, entry, turn, before) {
     vplan.figuresNode(entry, vctx));
   const figure = entry.chart && pins.mark(chartCard(entry.chart, !(result && !single)), { kind: "chart" });
   const outputs = [];
-  if (figure) outputs.push({ label: "그림 1", target: figure });
+  if (figure) {
+    if (visuals.inlineSQL(entry.visual_plan, "chart")) answer.append(figure);
+    else outputs.push({ label: "그림 1", target: figure });
+  }
   if (result && !single) {
-    // Build rows only when the evidence opens. Keep the preview for results beyond
-    // one rendering batch or with many columns, so a large result remains opt-in.
+    // Keep unrequested rows lazy. Even an explicitly included large table starts with a preview.
     const first = result.rows.length > 500 || result.rows.length * result.columns.length > 10000 ? 8 : undefined;
-    outputs.push({ label: "표 1", build: () => pins.own(dataTable(result, {
+    const build = () => pins.own(dataTable(result, {
       first, key: `${entry.id}-table`, label: `결과 표: ${entry.question}`, card: false, caption: "표 1. 조회 결과",
       actions: [tableButtons(result, entry.question, entry.id, app.hasExcel() ? `${entryUrl}/result.xlsx` : null), tableBox,
         vplan.quickActions(entry, { from: "sql", n: 0 }, vctx)],
-    }), tableBox) });
+    }), tableBox);
+    if (visuals.inlineSQL(entry.visual_plan, "table")) answer.append(build());
+    else outputs.push({ label: "표 1", build });
   }
   if (outputs.length) {
     const refs = h("div", { class: "row answer-refs", "aria-label": "조회 근거" });
@@ -2973,7 +3085,7 @@ function paintComposer() {
   modeButton.hidden = !paintMode();
   formats.paint(app, formatButton);
   onceButton.hidden = !connections.multi() || answering || reason === "gone";
-  visualButton.hidden = !paintVisuals() || (plain && !looksUp());  // no chart note goes with a talk without data
+  visualButton.hidden = !paintVisuals();  // A plain conversation can request visuals of the message itself.
   paintPlain(reason);
   composer.classList.toggle("plain-chat", plain);  // the 딥리서치 switch searches the data: not offered here
   composer.classList.toggle("plain-talk", plain && !looksUp());  // a talk has no tool: no external tool to pick
@@ -3765,11 +3877,6 @@ async function submit(given, once = null) {
       const search = tab.search;
       await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { search }));
       if (tab.search === search) delete tab.search;
-    }
-    if ("visuals" in tab) {  // 시각화 chosen before the conversation existed: stored before the question goes
-      const level = tab.visuals;
-      await app.mutateChats(() => app.api(`${app.base(project)}/chats/${cid}`, "PATCH", { visuals: level }));
-      if (tab.visuals === level) delete tab.visuals;
     }
     await saveTabChoice(project, cid, tab);
     const consume = await formats.apply(app, project, from, cid, body);

@@ -697,6 +697,33 @@ progress.cu-high::-moz-progress-bar{background:var(--crit)}
   .vis-pick .cb-val,.vis-pick .chev{display:none}
   .vis-pick{min-width:var(--ctl-sm);padding-inline:var(--sp-2)}
 }
+/* Keep the current picks legible when phone users expand the action row. */
+.composer .mp-row[data-open] .vis-pick .cb-val{display:inline}
+#dlg.vis-required .dlg-body{gap:var(--sp-2);overscroll-behavior:contain}
+.vis-required .vis-count{display:flex;flex:none;flex-wrap:wrap;background:var(--bg-raised);align-items:center;justify-content:space-between;gap:var(--sp-2);font:var(--f-ui);color:var(--ink2)}
+.vis-required .vis-count [role=status]{margin-right:auto;color:var(--accent-ink);font-weight:var(--w-med)}
+@media (max-width:399px){.vis-required .vis-count .btn.small{padding-inline:var(--sp-1)}}
+.vis-required .vis-options{display:grid;flex:none;min-width:0;margin:0;padding:0;gap:var(--sp-4);border:0}
+.vis-options h3{margin:0 0 var(--sp-2);font:var(--f-ui);font-weight:var(--w-med)}
+.vis-options .vis-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}
+@media (min-width:720px){.vis-options section+section .vis-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media (max-width:319px){.vis-options .vis-grid{grid-template-columns:minmax(0,1fr)}}
+@media (min-height:510px){
+  .vis-required .vis-count{position:sticky;top:calc(-1 * var(--sp-2));z-index:1;padding-block:var(--sp-1)}
+  .vis-options input,.vis-options label{scroll-margin-block-start:calc(var(--ctl) + var(--sp-4))}
+}
+@media (max-height:509px){
+  :root[data-mode=app] #dlg.vis-required footer{flex-direction:row}
+  #dlg.vis-required header{padding-block:var(--sp-1)}
+}
+.vis-options label{display:flex;align-items:center;gap:var(--sp-2);min-width:0;min-height:var(--ctl);padding:var(--sp-2) var(--sp-3);
+  background:var(--bg);border:1px solid var(--line-btn);border-radius:var(--r-2);font:var(--f-ui);font-weight:var(--w-med);cursor:pointer}
+.vis-options input{flex:none;width:17px;height:17px;margin:0;accent-color:var(--accent)}
+.vis-options label:hover{border-color:var(--accent)}
+.vis-options label:has(:checked){background:var(--accent-soft);color:var(--accent-ink);border-color:var(--accent)}
+.vis-options label:has(:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.vis-options small{display:block;font:var(--f-meta);color:var(--ink2);word-break:keep-all;overflow-wrap:anywhere}
+.vis-options:disabled label{cursor:wait}
 .vis-auto{margin:var(--sp-3) 0}
 .vis-auto>summary{cursor:pointer;font:var(--f-ui);color:var(--ink2);display:inline-flex;align-items:center;gap:var(--sp-1)}
 .vis-why{margin:0 0 var(--sp-1);font:var(--f-ui);color:var(--ink2)}

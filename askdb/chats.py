@@ -26,6 +26,7 @@ from pathlib import Path
 from . import agent, keepsession, keywords, md, modepick, osdep, relpics
 from . import statlog
 from .config import Project
+from .visuals import check_required, required_of
 
 ID = re.compile(r"[cf][0-9a-f]{10}")
 CATEGORY = re.compile(r"k[0-9a-f]{8}")
@@ -162,12 +163,12 @@ class ChatStore:
         return _view(node)
 
     def update(self, id: str, *, title=_KEEP, parent=_KEEP, pinned=_KEEP, scope=_KEEP, model=_KEEP,
-               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP, mode=_KEEP,
+               effort=_KEEP, answer_mode=_KEEP, connection=_KEEP, visuals=_KEEP, visual_required=_KEEP, mode=_KEEP,
                search=_KEEP, note=_KEEP, note_scope=_KEEP) -> dict:
         """Rename, move, pin, scope and choose the model and level. A conversation's `updated_at`
         moves only with new entries. `model` and `effort` of None (or "") go back to the default;
-        a new model drops the level unless one is given with it. `visuals` (시각화: off, auto,
-        always) is the conversation's own; None goes back to the saved setting.
+        a new model drops the level unless one is given with it. `visuals` is the conversation's
+        automatic level. `visual_required` selects formats independently of that level.
 
         `mode` switches between 자료 질문 and 일반 대화 at any point: the entries stay, and `switches` gets
         [entries so far, new mode], the marker line the page draws before the next entry. `search` is the
@@ -270,6 +271,17 @@ class ChatStore:
                 changed.pop("visuals", None)
             else:
                 changed["visuals"] = visuals
+        if visual_required is not _KEEP:
+            if node["type"] != "chat":
+                raise ChatError(400, "필수 시각화는 대화에만 지정할 수 있습니다.")
+            try:
+                required = check_required(visual_required)
+            except ValueError as exc:
+                raise ChatError(400, str(exc)) from None
+            if required:
+                changed["visual_required"] = required
+            else:
+                changed.pop("visual_required", None)
         if changed != node:
             if node["type"] == "folder":
                 changed["updated_at"] = _now()
@@ -1186,6 +1198,8 @@ def _view(node: dict) -> dict:
         return dict(node)
     if (mode := modepick.normalize(node.get("answer_mode"), None)):
         node = {**node, "answer_mode": mode}
+    if "visual_required" in node:
+        node = {**node, "visual_required": required_of(node)}
     return {**node, "seen": _seen(node), "last": node.get("last"), "scope": list(node.get("scope") or []),
             "mode": node.get("mode") if node.get("mode") in MODES else "data", "search": node.get("search") is True,
             "switches": [list(m) for m in node.get("switches") or []]}

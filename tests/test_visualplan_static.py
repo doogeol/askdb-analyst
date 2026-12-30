@@ -290,3 +290,114 @@ def test_the_stylesheet_has_the_classes_the_script_writes():
         assert f".{name}" in css, name
     assert "@media (max-width:480px)" in css and ".vp-late .vp-bar{display:none}" in css
     assert classes  # the script does write classes
+
+
+# The answer in ui.js, including the controls and captions, without a browser.
+ANSWER_DOM = """
+globalThis.document = { createElement(tag) { return { tag, attrs: {}, children: [],
+  setAttribute(k, v) { this.attrs[k] = String(v); }, addEventListener() {}, querySelectorAll() { return []; },
+  append(...c) { this.children.push(...c); }, replaceChildren(...c) { this.children = c; } }; } };
+const pins = [];
+const ctx = { chart: () => document.createElement("svg"), diagram: () => document.createElement("svg"),
+  pin: (node, n) => { pins.push(n); return node; } };
+const nodes = el => el.children ? [el, ...el.children.flatMap(nodes)] : [el];
+const show = (entry, render = ctx) => {
+  pins.length = 0;
+  const all = nodes(P.figuresNode(entry, render));
+  out({pins, tags: all.map(e => e.tag).filter(Boolean), text: all.filter(e => typeof e === "string").join(" ")});
+};
+"""
+
+
+@needs_js
+def test_required_figures_all_ten_open_with_original_pin_indices(tmp_path):
+    kinds = ["chart", "table", "flow", "tree", "sequence", "state", "er", "mindmap", "timeline", "wave"]
+    figures = [chart(), {"id": "vp-00000001", "kind": "table", "type": "table", "table": {"columns": ["이름"], "rows": [["가"]]}}]
+    for n, kind in enumerate(kinds[2:], 2):
+        figures.append({"id": f"vp-{n:08x}", "kind": "diagram", "type": "tree" if kind == "mindmap" else kind,
+                        "lang": kind if kind in {"mindmap", "wave"} else "diagram", "text": "A -> B"})
+    requests = [{"type": kind, "status": "added"} for kind in kinds]
+    chosen = {"id": "req", "visual_required": kinds, "visual_plan": plan(*figures, requests=requests)}
+    automatic = {"id": "auto", "visual_plan": plan(*figures)}
+    req, auto = run(tmp_path, ANSWER_DOM + "show(chosen); show(automatic);", chosen=chosen, automatic=automatic)
+    assert req["pins"] == list(range(10)) and "details" not in req["tags"]
+    assert "시각화" in req["text"] and "자동 생성" in req["text"] and "신호 파형" in req["text"]
+    assert auto["pins"] == list(range(4)) and "details" in auto["tags"] and "그림 4개 더 보기" in auto["text"]
+
+
+@needs_js
+def test_eighteen_requests_keep_distinct_chart_types_and_share_the_auto_chart(tmp_path):
+    specific = ["bar", "line", "area", "stacked", "scatter", "donut", "histogram", "kpi"]
+    diagrams = ["flow", "tree", "sequence", "state", "er", "mindmap", "timeline", "wave"]
+    keys = ["chart", "table", *diagrams, *specific]
+    figures = [{"id": "vp-00000000", "kind": "table", "type": "table", "table": {"columns": ["이름"], "rows": [["가"]]}}]
+    for n, kind in enumerate(diagrams, 1):
+        figures.append({"id": f"vp-{n:08x}", "kind": "diagram", "type": "tree" if kind == "mindmap" else kind,
+                        "lang": kind if kind in {"mindmap", "wave"} else "diagram", "text": "A -> B"})
+    for n, kind in enumerate(specific[:-1], 9):
+        figures.append({**chart(f"vp-{n:08x}", type="bar" if kind == "histogram" else kind), "type": kind})
+    figures.append({"id": "vp-12121212", "kind": "kpi", "type": "kpi", "tiles": [{"label": "응답 시간", "value": "12 ms"}]})
+    chosen = {"id": "all", "visual_required": keys, "visual_plan": plan(*figures)}
+    full, inferred, hist, failed, included = run(tmp_path, ANSWER_DOM + """
+        show(chosen);
+        out(P.cleanPlan(chosen.visual_plan, chosen.visual_required).requests.map(r => r.status));
+        show(histogram);
+        show(histogram, {...ctx, chart() {throw new Error("failed");}});
+        out(P.cleanPlan(source, ["chart", "line"]).requests.map(r => r.status));
+        """, chosen=chosen,
+        histogram={"id": "hist", "visual_required": ["chart", "bar", "histogram"], "visual_plan": plan(figures[-2])},
+        source=plan(requests=[{"type": "line", "status": "included", "source": "sql"}]))
+    assert full["pins"] == list(range(17)) and "details" not in full["tags"]
+    assert "필수 시각화 18종 반영" in full["text"] and "핵심 수치" in full["text"]
+    assert inferred == ["added"] * 18
+    assert hist["pins"] == [0] and "3종 중 2종 반영" in hist["text"] and "히스토그램" in hist["text"]
+    assert "필수 시각화 3종 미반영" in failed["text"]
+    assert included == ["included", "included"]
+
+
+@needs_js
+def test_required_included_and_missing_are_visible_without_extra_figures(tmp_path):
+    requests = [{"type": "table", "status": "included"}, {"type": "wave", "status": "missing", "reason": HOSTILE[0]}]
+    answer = {"id": "part", "visual_required": ["wave", "table"], "visual_plan": plan(requests=requests)}
+    entry, included = run(tmp_path, ANSWER_DOM + "show(answer); show(model);", answer=answer,
+                          model={"id": "ok", "visual_plan": plan(requests=requests[:1])})
+    assert "본문 포함" in entry["text"] and "표" in entry["text"]
+    assert "신호 파형" in entry["text"] and HOSTILE[0] in entry["text"]
+    assert not set(entry["tags"]) & {"details", "figure", "img"}
+    assert "본문 포함" in included["text"] and "표시하지 못한 항목" not in included["text"]
+
+
+@needs_js
+def test_untrusted_request_status_and_unknown_type_do_not_unlock_ten(tmp_path):
+    invalid = [{"type": "__proto__", "status": "added"}, {"type": "chart", "status": "fake"}, None]
+    figures = [chart(f"vp-{i:08x}") for i in range(12)]
+    both = invalid + [{"type": "table", "status": "missing", "reason": "x" * 600}, {"type": "table", "status": "added"}]
+    bad, rows = run(tmp_path, "out(P.cleanPlan(a).figures.length); out(P.cleanPlan(b).requests);",
+                    a=plan(*figures, requests=invalid), b=plan(requests=both))
+    assert bad == 8
+    assert rows == [{"type": "table", "status": "missing", "reason": "x" * 200}]
+
+
+@needs_js
+def test_required_fallback_partial_reply_and_render_failure(tmp_path):
+    selected = {"id": "few", "visual_required": ["chart", "sequence"], "visual_plan": plan(chart())}
+    old, missing, partial, failed = run(tmp_path, ANSWER_DOM + """
+        show({id: "old"});
+        show({id: "lost", visual_required: ["flow", "tree"]});
+        show(selected);
+        show(selected, {...ctx, chart() { throw new Error("render failed"); }});
+        """, selected=selected)
+    assert old["text"] == "" and old["tags"] == ["div", "p", "div"]
+    assert "흐름도 · 구조도" in missing["text"] and missing["text"].count("결과가 기록되지 않았습니다") == 1
+    assert partial["pins"] == [0] and "2종 중 1종 반영" in partial["text"]
+    assert "차트" in partial["text"] and "시퀀스" in partial["text"]
+    assert "자동 생성" not in failed["text"] and "표시하지 못했습니다" in failed["text"]
+
+
+@needs_js
+def test_all_required_already_in_answer_are_counted_in_basis_and_redraw(tmp_path):
+    response = {"visual_plan": plan(requests=[{"type": "table", "status": "included"}, {"type": "er", "status": "included"}])}
+    basis, status = run(tmp_path, "out(P.summaryLine(P.cleanPlan(response.visual_plan))); out(P.resultText(response));",
+                        response=response)
+    assert "필수 시각화 2종 반영" in status
+    assert status in basis and "그림 0개" not in basis

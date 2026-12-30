@@ -7,6 +7,42 @@ export const WORDS = { off: "끄기", less: "적게", auto: "자동", always: "�
 export const DEFAULT = "always";
 export const levelOr = (value, fallback = DEFAULT) => (LEVELS.includes(value) ? value : fallback);
 
+// Conversation choices use the same ids as visual_plan.requests. Treat missing/old fields as no selection.
+const CHART_LABELS = {
+  bar: "막대", line: "선", area: "영역", stacked: "누적 막대", scatter: "산점도",
+  donut: "도넛", histogram: "히스토그램", kpi: "핵심 수치",
+};
+export const CHART_CHOICES = Object.keys(CHART_LABELS);
+export const REQUIRED_LABELS = {
+  chart: "차트(자동)", table: "표", flow: "흐름도", tree: "구조도", sequence: "시퀀스",
+  state: "상태도", er: "관계도", mindmap: "마인드맵", timeline: "타임라인", wave: "신호 파형",
+  ...CHART_LABELS,
+};
+
+export const requiredTypes = (value) => Array.isArray(value)
+  ? Object.keys(REQUIRED_LABELS).filter((key) => value.includes(key)) : [];
+
+// Level changes keep explicit picks, except for a deliberate switch to off. Apply both keys in one PATCH.
+export function levelPatch(value, saved) {
+  return (value ?? saved) === "off" ? { visuals: value, visual_required: [] } : { visuals: value };
+}
+
+export function requiredPatch(value, level) {
+  const types = requiredTypes(value);
+  return types.length && level === "off" ? { visual_required: types, visuals: "auto" } : { visual_required: types };
+}
+
+// Only the server's decision about this particular output can move it out of the collapsed evidence.
+export function inlineSQL(plan, type) {
+  if (!(type === "chart" || type === "table") || plan?.v !== 1 || !Array.isArray(plan.requests)) return false;
+  const rows = plan.requests.slice(0, Object.keys(REQUIRED_LABELS).length);
+  const choices = type === "chart" ? ["chart", ...CHART_CHOICES] : ["table"];
+  return choices.some((key) => {
+    const row = rows.find((r) => r?.type === key);
+    return row?.status === "included" && row.source === "sql";
+  });
+}
+
 // --- numbers written as text (askdb/visuals.py to_number; tests/test_visuals.py compares the two) ---------
 
 const NUMBER = /^[₩$€£¥]?\s*([+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+))\s*(%|[A-Za-z가-힣]{1,4})?$/;
